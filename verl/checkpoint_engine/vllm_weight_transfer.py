@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from collections.abc import Iterator, Mapping
 from functools import cached_property, lru_cache
@@ -29,6 +30,7 @@ from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegist
 from verl.utils.distributed.net_utils import get_free_port
 
 logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 try:
     from vllm.distributed.weight_transfer.base import WeightSource as _WeightSourceBase
