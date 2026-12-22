@@ -232,6 +232,12 @@ class vLLMColocateWorkerExtension:
             apply_vllm_quant_patches()
             nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
+        weight_transfer_config = getattr(vllm_config, "weight_transfer_config", None)
+        if getattr(weight_transfer_config, "backend", None) == "sparse_nccl":
+            from verl.workers.rollout.vllm.patch.sparse_nccl_patch import install_sparse_nccl_patches
+
+            install_sparse_nccl_patches()
+
         # TODO: For ascend NPU, when the corresponding vllm-ascend version is upgraded to v0.13.0,
         # please remove the VLLM_ASCEND_REQUIRED_ENV_VARS variable replacement action.
         # This is only a fix for vllm version < v0.13.0.

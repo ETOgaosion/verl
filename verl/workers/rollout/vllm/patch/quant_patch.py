@@ -313,9 +313,11 @@ def apply_vllm_quant_patches():
     from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
         install_nvfp4_per_token_compressed_tensors_patch,
     )
+    from verl.workers.rollout.vllm.patch.sparse_nccl_patch import install_sparse_nccl_patches
 
     install_mxfp4_mxfp8_compressed_tensors_patch()
     install_nvfp4_per_token_compressed_tensors_patch()
+    install_sparse_nccl_patches()
     if _vllm_patches:
         logger.debug("vLLM quantization patches already applied")
         return
