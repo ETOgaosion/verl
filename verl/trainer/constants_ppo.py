@@ -20,8 +20,9 @@ from pathlib import Path
 import torch
 from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
+from verl.plugin.platform import get_platform
 from verl.single_controller.ray.base import TRAINING_WORKER_OMP_NUM_THREADS_ENV
-from verl.utils.distributed.device import BATCH_INVARIANT_ENV, get_device_capability
+from verl.utils.distributed.device import BATCH_INVARIANT_ENV, get_device_capability, get_nccl_backend
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +192,23 @@ def get_ppo_ray_runtime_env(config=None):
     # Always forward these at call-time, not import-time.
     for key in ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "VERL_RL_INSIGHT_ENABLE"):
         runtime_env["env_vars"][key] = os.environ.get(key, "0")
+    # Disaggregated NCCL weight-sync backends pair training workers with rollout servers whose
+    # platform rollout_env_vars() default NCCL_CUMEM_ENABLE=0. Match that on the trainer so
+    # ncclCommInitRank does not hang on mismatched cuMem settings (NCCL < 2.29.7 lacks NCCL_NO_CACHE).
+    ce_backend = None
+    if config is not None:
+        from omegaconf import OmegaConf
+
+        ce_backend = OmegaConf.select(config, "actor_rollout_ref.rollout.checkpoint_engine.backend", default=None)
+    if ce_backend in {
+        get_nccl_backend(),
+        "delta_sharded",
+        "vllm_nccl",
+        "vllm_sparse_nccl",
+    } and "NCCL_CUMEM_ENABLE" not in job_runtime_env.get("env_vars", {}):
+        cumem = get_platform().rollout_env_vars().get("NCCL_CUMEM_ENABLE")
+        if cumem is not None:
+            runtime_env["env_vars"]["NCCL_CUMEM_ENABLE"] = cumem
     # Forward only when set: empty string breaks vLLM ParallelConfig int parsing.
     for key in (
         "VLLM_DISABLE_COMPILE_CACHE",

@@ -109,3 +109,19 @@ def test_batch_invariant_requested_by_any_fsdp_engine():
     assert batch_invariant_requested(_trainer_config(off, on, off)) is True
     assert batch_invariant_requested(_trainer_config(off, off, on)) is True
     assert batch_invariant_requested(_trainer_config(None, None, {})) is False
+
+
+def test_disaggregated_nccl_backend_aligns_nccl_cumem_enable():
+    for backend in ("vllm_nccl", "vllm_sparse_nccl", "nccl"):
+        cfg = OmegaConf.create({"actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": backend}}}})
+        with patch.dict(os.environ, {}, clear=True):
+            env_vars = get_ppo_ray_runtime_env(cfg)["env_vars"]
+        assert env_vars["NCCL_CUMEM_ENABLE"] == "0"
+
+        with patch.dict(os.environ, {"NCCL_CUMEM_ENABLE": "1"}, clear=True):
+            env_vars = get_ppo_ray_runtime_env(cfg)["env_vars"]
+        assert env_vars["NCCL_CUMEM_ENABLE"] == "1"
+
+    m2n_cfg = OmegaConf.create({"actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": "vllm_nccl_m2n"}}}})
+    with patch.dict(os.environ, {}, clear=True):
+        assert "NCCL_CUMEM_ENABLE" not in get_ppo_ray_runtime_env(m2n_cfg)["env_vars"]
