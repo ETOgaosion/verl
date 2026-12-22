@@ -23,10 +23,11 @@ Design follows THUDM/slime's delta-sync implementation
 (``slime/backends/megatron_utils/update_weight/update_weight_from_distributed_delta.py``).
 """
 
-from .encode import DeltaFlush, DeltaParam, checksum
+from .encode import DeltaFlush, DeltaParam, QuantBlockMeta, checksum
 
 __all__ = [
     "DeltaFlush",
     "DeltaParam",
+    "QuantBlockMeta",
     "checksum",
 ]

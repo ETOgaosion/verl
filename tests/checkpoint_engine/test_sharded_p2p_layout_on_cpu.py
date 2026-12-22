@@ -910,9 +910,8 @@ def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs()
 
 
 def test_sharded_p2p_rejects_quantized_rollout_and_qat():
-    """``sharded_p2p`` shard export bypasses the trainer-side rollout weight quantizer, so a
-    quantized checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and
-    other backends pass."""
+    """DeepSeek-V4's mixed layout still cannot be shard-exported. A plain FP8 config that is
+    not the supported 128x128 block scheme fails in the FP8 exporter instead."""
     from types import SimpleNamespace
 
     from verl.workers.qat import dispatch_rollout_weight_quantizer
@@ -934,10 +933,13 @@ def test_sharded_p2p_rejects_quantized_rollout_and_qat():
     assert dispatch_rollout_weight_quantizer(model_config=_model(), rollout_config=_rollout()) is None
     # DeepSeek-V4's native FP8 still passes through for the other backends
     assert dispatch_rollout_weight_quantizer(model_config=_model(fp8), rollout_config=_rollout("nixl")) is not None
-    vlm = _model(text_config=SimpleNamespace(model_type="qwen3", quantization_config=fp8), model_type="qwen3_vl")
-    for model, qat in ((_model(fp8), None), (vlm, None), (_model(fp8), SimpleNamespace(enable=True, mode="fp8"))):
+    # Its mixed layout is produced by Megatron-Bridge's full export, not a local block quantizer.
+    for model, qat in ((_model(fp8), None), (_model(fp8), SimpleNamespace(enable=True, mode="fp8"))):
         with pytest.raises(NotImplementedError, match="sharded_p2p"):
             dispatch_rollout_weight_quantizer(model_config=model, rollout_config=_rollout(), qat_config=qat)
+    vlm = _model(text_config=SimpleNamespace(model_type="qwen3", quantization_config=fp8), model_type="qwen3_vl")
+    with pytest.raises(NotImplementedError, match="FP8_BLOCK"):
+        dispatch_rollout_weight_quantizer(model_config=vlm, rollout_config=_rollout(), qat_config=None)
 
 
 @pytest.mark.parametrize("model", [{"lora_rank": 8}, {"lora_rank": 8, "lora": {"merge": True}}, {"lora": {"rank": 8}}])

@@ -782,7 +782,18 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             raise TimeoutError("sharded_p2p: timed out waiting for P2P WRITE completion") from e
 
     # ------------------------------------------------------------------ trainer side
+    def _rollout_quantizer(self, engine):
+        quantizer = getattr(engine, "_rollout_weight_quantizer", None)
+        if quantizer is None or not getattr(quantizer, "supports_shard_quant", False):
+            return None
+        return quantizer
+
     def _iter_export(self, engine):
+        quantizer = self._rollout_quantizer(engine)
+        if quantizer is not None:
+            from verl.workers.qat.quant_delta import iter_quantized_export
+
+            return iter_quantized_export(engine, quantizer)
         gen, _ = engine.get_per_tensor_param_shard()
         return gen
 
@@ -797,17 +808,19 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             return None
 
     def _wire_dtype(self, t: torch.Tensor) -> torch.dtype:
-        return self.rollout_dtype if t.is_floating_point() else t.dtype
+        return self.rollout_dtype if t.dtype in (torch.float16, torch.bfloat16, torch.float32) else t.dtype
 
     def _hf_entries(self, src_name: str, slots, dtype_name: str) -> list[ParamEntry]:
         """The entries of one HF-coordinate shard, in the wire dtype (the send loop casts to it)."""
         dtype = getattr(torch, dtype_name.replace("torch.", ""))
-        dtype = self.rollout_dtype if dtype.is_floating_point else dtype
+        dtype = self.rollout_dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype
         return [ParamEntry(name, tuple(shape), dtype, src_name) for name, shape in slots]
 
     def _build_layout(self, engine) -> BucketLayout:
         """First sync: one pass over the export builds the layout and this rank's write plan."""
-        if hasattr(engine, "get_per_tensor_param_hf_shard"):
+        # Quantized shards are already HF-named packed tensors. The BF16 HF converter
+        # would plan writes in the wrong dtype and shape.
+        if self._rollout_quantizer(engine) is None and hasattr(engine, "get_per_tensor_param_hf_shard"):
             return self._build_hf_layout(engine)
 
         model_type = self._model_type(engine)
@@ -1138,7 +1151,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             slices = box_plan.get(src_name, []) if wire_format == RANK_LOCAL else self._plan_cache[src_name][1]
             if slices:
                 local = local.detach()
-                if local.is_floating_point() and local.dtype != self.rollout_dtype:
+                if local.dtype in (torch.float16, torch.bfloat16, torch.float32) and local.dtype != self.rollout_dtype:
                     local = local.to(self.rollout_dtype)
                 u8 = local.contiguous().view(-1).view(torch.uint8)
                 for s_ in slices:

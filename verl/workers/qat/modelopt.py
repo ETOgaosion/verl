@@ -119,32 +119,46 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
     """NVFP4 QDQ of the rollout's quantization, with straight-through grad."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, per_token: bool) -> torch.Tensor:
-        from verl.workers.qat.kernel.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
+    def forward(ctx, x: torch.Tensor, per_token: bool, global_scale: torch.Tensor | None) -> torch.Tensor:
+        from verl.workers.qat.kernel.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token
 
         shape = x.shape
         x2d = x.reshape(-1, shape[-1])
         if per_token:
             return fake_quantize_nvfp4_per_token(x2d).reshape(shape)
-        return fake_quantize_nvfp4(x2d, nvfp4_global_scale(x2d)).reshape(shape)
+        return fake_quantize_nvfp4(x2d, global_scale).reshape(shape)
 
     @staticmethod
     def backward(ctx, grad):
-        return grad, None
+        return grad, None, None
+
+
+def _nvfp4_sticky_key(quantizer, suffix: str) -> str:
+    base = getattr(quantizer, "verl_sticky_key", None) or getattr(quantizer, "name", None) or f"id:{id(quantizer)}"
+    return f"{base}{suffix}"
 
 
 def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     # One global scale per expert matrix, as the export computes it; the fused linear_fc1
     # holds gate_proj and up_proj, which the export gives one shared scale.
+    # Train and export share that scale when ``verl_sticky_key`` is the HF module prefix.
+    from verl.workers.qat.kernel.nvfp4_scale import shared_sticky_nvfp4
+
+    store = shared_sticky_nvfp4()
     if inputs.ndim > 2:
         # TEGroupedLinear stores one expert matrix per leading entry.
-        return torch.stack([_Nvfp4FakeQuant.apply(weight, False) for weight in inputs], dim=0)
-    return _Nvfp4FakeQuant.apply(inputs, False)
+        outs = []
+        for index, weight in enumerate(inputs):
+            scale, _ = store(_nvfp4_sticky_key(quantizer, f":{index}"), weight)
+            outs.append(_Nvfp4FakeQuant.apply(weight, False, scale))
+        return torch.stack(outs, dim=0)
+    scale, _ = store(_nvfp4_sticky_key(quantizer, ""), inputs)
+    return _Nvfp4FakeQuant.apply(inputs, False, scale)
 
 
 def _nvfp4_input_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     # The rollout's per-token MoE kernel quantizes each token with its own global scale.
-    return _Nvfp4FakeQuant.apply(inputs, True)
+    return _Nvfp4FakeQuant.apply(inputs, True, None)
 
 
 if not is_registered_quant_backend(_FP8_BLOCK_BACKEND):

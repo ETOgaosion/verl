@@ -311,15 +311,16 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     def _publish_flush(self, flush: DeltaFlush, first: bool, is_last: bool) -> None:
         meta = {
             "is_full": first,
-            "encoding": self.encoding,
+            "encoding": flush.encoding,
             "is_last": is_last,
             "terminal_empty": False,
             "pos_numel": int(flush.positions_cpu.numel()),
             "val_numel": int(flush.values_gpu.numel()),
             "val_dtype": str(flush.values_gpu.dtype).replace("torch.", ""),
             "spec": {
-                "encoding": self.encoding,
+                "encoding": flush.encoding,
                 "params": [vars(p) for p in flush.params],
+                "blocks": [vars(block) for block in flush.blocks] if flush.blocks else [],
                 "checksum": int(flush.checksum),
             },
         }
@@ -434,7 +435,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         self, *args, encoding: str = "indices", batch_gather: int = 32, verify_every: int = 0, **kwargs
     ) -> None:
         super().__init__(*args, **kwargs)
-        assert encoding == "indices", f"delta_sharded ships only the 'indices' position encoding; got {encoding!r}"
+        if encoding not in {"indices", "quant_blocks", "raw_dense"}:
+            raise AssertionError(f"delta_sharded ships 'indices', 'quant_blocks', or 'raw_dense'; got {encoding!r}")
         self.encoding = encoding
         # SGLang supports verify_every > 0; vLLM rejects it at startup.
         self.verify_every = int(verify_every)
@@ -557,7 +559,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             assert name not in seen_names, f"full export yields duplicate HF tensor {name!r}"
             seen_names.add(name)
             tensor = tensor.detach()
-            if tensor.is_floating_point() and tensor.dtype != self.rollout_dtype:
+            if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32) and tensor.dtype != self.rollout_dtype:
                 tensor = tensor.to(self.rollout_dtype)
             if not is_r0:
                 del tensor
@@ -598,6 +600,67 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             "checkpoint_engine/flushes": float(n_flushes),
         }
 
+    def _send_quant_blocks(self, engine, quantizer, global_steps: int | None):
+        """Steady quantized sync: changed blocks, or a full refresh when the vote says so.
+
+        Every trainer rank has to enter (the vote and the HF export are collective).
+        Only the master publishes.
+        """
+        from verl.workers.qat.quant_delta import (
+            assemble_dense_flush,
+            assemble_quant_flush,
+            diff_quant_export,
+            gather_dense_patches,
+            gather_patches,
+            iter_quantized_export,
+            reduce_vote,
+        )
+
+        if not self._shard_seeded:
+            full, _ = engine.get_per_tensor_param()
+            metrics = self._send_full_seed(full, global_steps)
+            self._quant_snaps = {}
+            diff_quant_export(
+                list(iter_quantized_export(engine, quantizer)),
+                self._quant_snaps,
+                layout=getattr(quantizer, "live_layout", "origin"),
+            )
+            self._shard_seeded = True
+            return metrics
+
+        vote, patches, dense_patches = diff_quant_export(
+            list(iter_quantized_export(engine, quantizer)),
+            self._quant_snaps,
+            layout=getattr(quantizer, "live_layout", "origin"),
+        )
+        if reduce_vote(vote):
+            full, _ = engine.get_per_tensor_param()
+            return self._send_full_seed(full, global_steps)
+
+        patches = gather_patches(patches)
+        dense_patches = gather_dense_patches(dense_patches)
+        if self.is_master:
+            flushes = []
+            if patches:
+                flushes.append(assemble_quant_flush(patches))
+            if dense_patches:
+                flushes.append(assemble_dense_flush(dense_patches))
+            if not flushes:
+                self._publish_terminal(False)
+            else:
+                for i, flush in enumerate(flushes):
+                    self._publish_flush(flush, first=False, is_last=(i == len(flushes) - 1))
+        if not self.is_master:
+            return None
+        changed = sum(int(patch.block_ids.numel()) for patch in patches) + sum(
+            int(dp.indices.numel()) for dp in dense_patches
+        )
+        return {
+            "checkpoint_engine/changed_ratio": 0.0 if vote.total == 0 else changed / vote.total,
+            "checkpoint_engine/changed_elems": float(changed),
+            "checkpoint_engine/flushes": float(bool(patches or dense_patches)),
+        }
+
     async def send_weights(
         self,
         engine,
@@ -616,6 +679,9 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # each one as soon as it fills (then frees it), so peak memory is ~2 buckets rather than the
         # whole model.
         assert self.rank <= 0, "Trainer workers other than rank 0 should not send weights."
+        quantizer = getattr(engine, "_rollout_weight_quantizer", None)
+        if quantizer is not None and getattr(quantizer, "block_delta", False):
+            return self._send_quant_blocks(engine, quantizer, global_steps)
         if not self._shard_seeded:
             full, _ = engine.get_per_tensor_param()
             metrics = self._send_full_seed(full, global_steps)

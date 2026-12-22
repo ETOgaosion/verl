@@ -34,7 +34,21 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["fake_quantize_nvfp4", "fake_quantize_nvfp4_per_token", "nvfp4_global_scale", "quantize_nvfp4"]
+__all__ = [
+    "StickyNVFP4Scales",
+    "fake_quantize_nvfp4",
+    "fake_quantize_nvfp4_per_token",
+    "nvfp4_global_scale",
+    "quantize_nvfp4",
+    "shared_sticky_nvfp4",
+    "sticky_nvfp4_global_scale",
+]
+
+from verl.workers.qat.kernel.nvfp4_scale import (  # noqa: E402
+    StickyNVFP4Scales,
+    shared_sticky_nvfp4,
+    sticky_nvfp4_global_scale,
+)
 
 _BLOCK = 16
 _FP4_MAX = 6.0

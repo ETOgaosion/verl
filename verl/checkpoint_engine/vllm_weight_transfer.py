@@ -473,30 +473,105 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 e = min(s + _SPARSE_MAX_ENTRY_ELEMS, flat.numel())
                 _push(name, tuple(tensor.shape), torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
 
+        def _seed_tensor(name: str, tensor: torch.Tensor) -> None:
+            nonlocal total_elems
+            tensor = tensor.detach()
+            if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32) and tensor.dtype != self.rollout_dtype:
+                tensor = tensor.to(self.rollout_dtype)
+            if not is_sender:
+                del tensor
+                return
+            total_elems += tensor.numel()
+            if tensor.numel() < _SPARSE_INDEX_LIMIT:
+                _seed(name, tensor)
+            else:
+                parts, transpose = _large_expert_layout(name, tuple(tensor.shape), tensor.dtype, hf_config)
+                canonical = tensor.transpose(1, 2) if transpose else tensor
+                # Keep copies bounded to one projection, even for transposed checkpoints.
+                for part in parts:
+                    expert, offset = divmod(part.src_elem_offset, canonical[0].numel())
+                    row = offset // part.shape[1]
+                    _seed(part.name, canonical[expert, row : row + part.shape[0]])
+
+        quantizer = getattr(engine, "_rollout_weight_quantizer", None)
+        block_delta = quantizer is not None and getattr(quantizer, "block_delta", False)
         if not self._shard_seeded:
             if not self.skip_seed:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
-                    tensor = tensor.detach()
-                    if not tensor.is_floating_point():
-                        continue
-                    if tensor.dtype != self.rollout_dtype:
-                        tensor = tensor.to(self.rollout_dtype)
-                    if not is_sender:
-                        del tensor
-                        continue
-                    total_elems += tensor.numel()
-                    if tensor.numel() < _SPARSE_INDEX_LIMIT:
-                        _seed(name, tensor)
-                    else:
-                        parts, transpose = _large_expert_layout(name, tuple(tensor.shape), tensor.dtype, hf_config)
-                        canonical = tensor.transpose(1, 2) if transpose else tensor
-                        # Keep copies bounded to one projection, even for transposed checkpoints.
-                        for part in parts:
-                            expert, offset = divmod(part.src_elem_offset, canonical[0].numel())
-                            row = offset // part.shape[1]
-                            _seed(part.name, canonical[expert, row : row + part.shape[0]])
-            engine.prime_delta_snapshots()
+                    _seed_tensor(name, tensor)
+            if block_delta:
+                from verl.workers.qat.quant_delta import diff_quant_export, iter_quantized_export
+
+                self._quant_snaps = {}
+                diff_quant_export(
+                    list(iter_quantized_export(engine, quantizer)),
+                    self._quant_snaps,
+                    layout=getattr(quantizer, "live_layout", "origin"),
+                )
+            else:
+                engine.prime_delta_snapshots()
             self._shard_seeded = True
+        elif block_delta:
+            from verl.workers.qat.quant_delta import (
+                diff_quant_export,
+                gather_dense_patches,
+                gather_patches,
+                iter_quantized_export,
+                reduce_vote,
+            )
+
+            vote, patches, dense_patches = diff_quant_export(
+                list(iter_quantized_export(engine, quantizer)),
+                self._quant_snaps,
+                layout=getattr(quantizer, "live_layout", "origin"),
+            )
+            patches = gather_patches(patches)
+            dense_patches = gather_dense_patches(dense_patches)
+            use_raw = reduce_vote(vote) or any(patch.layout != "canonical" for patch in patches)
+            if use_raw:
+                for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
+                    _seed_tensor(name, tensor)
+            elif is_sender:
+                seen_quant: set[str] = set()
+                for patch in patches:
+                    if patch.name not in seen_quant:
+                        seen_quant.add(patch.name)
+                        total_elems += patch.rows * patch.blocks_per_row * (patch.bytes_per_block + 1)
+                    width = patch.bytes_per_block
+                    ids = patch.block_ids.to(torch.int64)
+                    byte_ids = (ids.unsqueeze(1) * width + torch.arange(width, device=ids.device)).reshape(-1)
+                    packed_name = (
+                        patch.name
+                        if patch.name.endswith("weight")
+                        else f"{patch.name}{getattr(patch, 'q_suffix', 'weight_packed')}"
+                    )
+                    _push(
+                        packed_name,
+                        (patch.rows, patch.blocks_per_row * width),
+                        byte_ids.to(torch.int32),
+                        patch.qdata.reshape(-1),
+                    )
+                    _push(
+                        f"{patch.name}weight_scale",
+                        (patch.rows, patch.blocks_per_row),
+                        ids.to(torch.int32),
+                        patch.scales.reshape(-1),
+                    )
+                seen_dense: set[str] = set()
+                for dp in dense_patches:
+                    if dp.name not in seen_dense:
+                        seen_dense.add(dp.name)
+                        total_elems += dp.total_numel or int(torch.tensor(dp.full_shape).prod().item())
+                    vals = dp.values
+                    if (
+                        vals.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                        and vals.dtype != self.rollout_dtype
+                    ):
+                        vals = vals.to(self.rollout_dtype)
+                    idx = dp.indices.to(torch.int32)
+                    for s in range(0, int(idx.numel()), _SPARSE_MAX_ENTRY_ELEMS):
+                        e = min(s + _SPARSE_MAX_ENTRY_ELEMS, int(idx.numel()))
+                        _push(dp.name, dp.full_shape, idx[s:e], vals[s:e])
         else:
             weights, _ = engine.get_per_tensor_param_delta_shard()
 

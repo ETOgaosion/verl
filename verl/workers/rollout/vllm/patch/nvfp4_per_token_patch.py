@@ -293,9 +293,10 @@ def check_nvfp4_per_token_rollout(
     if mtp is not None and mtp.enable and mtp.enable_rollout:
         raise ValueError("Per-token NVFP4 rollout does not support speculative decoding/MTP")
     checkpoint_backend = getattr(rollout_config.checkpoint_engine, "backend", None)
-    if checkpoint_backend != "naive":
+    if checkpoint_backend not in {"naive", "sharded_p2p", "delta_sharded", "vllm_sparse_nccl"}:
         raise ValueError(
-            f"Per-token NVFP4 refits through the colocated naive IPC checkpoint backend, got {checkpoint_backend!r}"
+            f"Per-token NVFP4 refits through naive, sharded_p2p, delta_sharded, or vllm_sparse_nccl, "
+            f"got {checkpoint_backend!r}"
         )
     compilation_config.setdefault("cudagraph_mode", "FULL_DECODE_ONLY")
     if compilation_config["cudagraph_mode"] != "FULL_DECODE_ONLY":

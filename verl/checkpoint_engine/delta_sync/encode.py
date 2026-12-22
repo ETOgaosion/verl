@@ -13,19 +13,21 @@
 # limitations under the License.
 """On-wire schema for delta sync: per-parameter manifest, flush container, checksum.
 
-One layout: a uint8 positions blob (``indices`` encoding -- int32 or int64
-absolute positions) plus a parameter-dtype values tensor, described by a
-per-parameter manifest. Values are sent verbatim in the parameter's dtype.
+``indices`` is a uint8 positions blob (int32 or int64 absolute positions) plus
+a parameter-dtype values tensor. ``quant_blocks`` reuses that pair for changed
+quantized blocks: positions hold uint32 block ids and values hold the packed
+block bytes described by :class:`QuantBlockMeta`. ``raw_dense`` is a full
+quantized refresh and is decoded like ``dense``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Literal, Optional
 
 import torch
 
-DeltaEncodingName = Literal["indices"]
+DeltaEncodingName = Literal["indices", "quant_blocks", "raw_dense", "dense"]
 
 
 # ---------- diff ----------------------------------------------------------
@@ -47,6 +49,28 @@ class DeltaParam:
     pos_width: int  # 4 or 8 bytes per absolute position
     val_start: int
     val_end: int
+
+
+@dataclass
+class QuantBlockMeta:
+    """One parameter's changed blocks inside a ``quant_blocks`` flush.
+
+    Block ids are uint32 elements of the positions blob. ``qdata`` and
+    ``scales`` are byte ranges of the uint8 values blob.
+    """
+
+    name: str
+    block_ids_start: int
+    block_ids_end: int
+    qdata_start: int
+    qdata_end: int
+    scale_start: int
+    scale_end: int
+    rows: int
+    blocks_per_row: int
+    bytes_per_block: int
+    scale_dtype: str
+    layout: str
 
 
 def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
@@ -81,6 +105,7 @@ class DeltaFlush:
     positions_cpu: torch.Tensor
     values_gpu: torch.Tensor
     checksum: int
+    blocks: Optional[list[QuantBlockMeta]] = field(default=None)
 
     @property
     def nnz(self) -> int:

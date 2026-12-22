@@ -76,11 +76,16 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
             "indicates corruption between sender encode and receiver apply"
         )
 
-    if spec["encoding"] == "dense":
+    if spec["encoding"] in {"dense", "raw_dense"}:
         if spec.get("verify"):
             _verify_dense(model, spec["params"], values, bool(spec.get("is_last")))
             return
         _apply_dense(model, spec["params"], values)
+        _prime_origin_from_dense(model, spec["params"], values)
+        return
+
+    if spec["encoding"] == "quant_blocks":
+        _apply_quant_blocks(model, spec, positions, values)
         return
 
     encoding = spec["encoding"]
@@ -114,6 +119,134 @@ def _apply_dense(model: torch.nn.Module, params: list[dict], values: torch.Tenso
         chunk_bytes += nbytes
     if chunk:
         model.load_weights(chunk)
+
+
+def _prime_origin_from_dense(model: torch.nn.Module, params: list[dict], values: torch.Tensor) -> None:
+    """Keep a CPU copy of canonical packed weights so later block updates have a base."""
+    from verl.workers.rollout.origin_store import origin_store_of
+
+    grouped: dict[str, dict[str, torch.Tensor]] = {}
+    for param in params:
+        name = param["name"]
+        tensor = values[param["val_start"] : param["val_end"]].to(getattr(torch, param["dtype"])).view(param["shape"])
+        if name.endswith(".weight_global_scale") or name.endswith(".input_global_scale"):
+            continue
+        if name.endswith(".weight_packed"):
+            grouped.setdefault(name[: -len("weight_packed")], {})["qdata"] = tensor
+        elif name.endswith(".weight_scale"):
+            grouped.setdefault(name[: -len("weight_scale")], {})["scale"] = tensor
+        elif name.endswith(".weight") and (not tensor.is_floating_point() or tensor.element_size() == 1):
+            grouped.setdefault(name[: -len("weight")], {})["qdata"] = tensor
+    store = origin_store_of(model)
+    for prefix, parts in grouped.items():
+        if "qdata" in parts and "scale" in parts:
+            store.prime(prefix, parts["qdata"], parts["scale"])
+
+
+def _live_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    named: dict[str, torch.Tensor] = {}
+    named.update(dict(model.named_parameters()))
+    named.update(dict(model.named_buffers()))
+    return named
+
+
+def _apply_quant_blocks(model: torch.nn.Module, spec: dict, positions: torch.Tensor, values: torch.Tensor) -> None:
+    """Apply changed quantized blocks either in place or via the CPU origin shard."""
+    from verl.workers.qat.kernel.quant_scatter import scatter_quant_blocks_
+    from verl.workers.rollout.origin_store import origin_store_of
+
+    if positions.numel() % 4:
+        raise ValueError("quant_blocks positions are not a whole number of uint32 block ids")
+    block_ids = positions.view(torch.int32)
+    store = origin_store_of(model)
+    live = _live_tensors(model)
+    origin_used = False
+    for block in spec.get("blocks") or []:
+        ids = block_ids[block["block_ids_start"] : block["block_ids_end"]].to(torch.int64)
+        qdata = values[block["qdata_start"] : block["qdata_end"]].view(-1, block["bytes_per_block"])
+        scales = values[block["scale_start"] : block["scale_end"]].view(getattr(torch, block["scale_dtype"]))
+        prefix = block["name"]
+        if block["layout"] == "canonical":
+            packed_name = prefix if prefix.endswith("weight") else f"{prefix}weight_packed"
+            scale_name = f"{prefix}weight_scale"
+            if packed_name not in live or scale_name not in live:
+                raise KeyError(f"canonical quant block update could not find {packed_name} and {scale_name}")
+            scatter_quant_blocks_(
+                live[packed_name],
+                live[scale_name],
+                ids,
+                qdata,
+                scales,
+                blocks_per_row=block["blocks_per_row"],
+            )
+            continue
+        origin_used = True
+        if prefix not in store._params:
+            raise KeyError(f"origin store is missing {prefix}; the dense seed did not prime it")
+        store.apply_blocks(
+            prefix,
+            ids,
+            qdata,
+            scales,
+            rows=block["rows"],
+            blocks_per_row=block["blocks_per_row"],
+            bytes_per_block=block["bytes_per_block"],
+        )
+    if origin_used:
+        _refit_dirty_origin(model, store)
+
+
+def _refit_dirty_origin(model: torch.nn.Module, store) -> None:
+    """Reprocess only dirty MXFP4 modules when SGLang staged them; otherwise keep the CPU shard."""
+    dirty = set(store.dirty_names())
+    if not dirty:
+        return
+    from verl.workers.rollout.sglang.patch.fp4_refit_patch import (
+        reprocess_mxfp4_moe_layers,
+        restore_mxfp4_live,
+        stage_mxfp4_moe_params,
+    )
+
+    try:
+        staged = stage_mxfp4_moe_params(model)
+    except NotImplementedError:
+        return
+    if not staged:
+        return
+    dirty_staged = []
+    clean = []
+    for item in staged:
+        module_name = item[0]
+        prefixes = [prefix.rstrip(".") for prefix in dirty]
+        if any(module_name.startswith(prefix) or prefix.startswith(module_name) for prefix in prefixes):
+            if _copy_origin_into_staged(item, store, prefixes):
+                dirty_staged.append(item)
+                continue
+        clean.append(item)
+    restore_mxfp4_live(clean)
+    if dirty_staged:
+        reprocess_mxfp4_moe_layers(dirty_staged)
+        store.clear_dirty()
+
+
+def _copy_origin_into_staged(item, store, prefixes: list[str]) -> bool:
+    """Copy a dirty canonical shard into staged storage when the numel matches."""
+    _name, module, params, _derived = item
+    copied = False
+    for prefix in prefixes:
+        if prefix not in store._params:
+            continue
+        rec = store.get(prefix)
+        for pname, (param, _live, staging) in params.items():
+            if not pname.endswith("weight"):
+                continue
+            target = staging if isinstance(staging, torch.Tensor) else param.data
+            if target.numel() != rec["qdata"].numel():
+                continue
+            target.view(rec["qdata"].shape).copy_(rec["qdata"].to(device=target.device, dtype=target.dtype))
+            copied = True
+            break
+    return copied
 
 
 _VERIFY_STATS: dict = {"params": 0, "pieces": []}

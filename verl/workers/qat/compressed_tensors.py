@@ -327,10 +327,17 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
         return quantize_nvfp4(weight, global_scale)
 
-    def _emit(self, prefix: str, weights: dict[str, torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
-        from verl.workers.qat.kernel.nvfp4 import nvfp4_global_scale
+    def _emit(
+        self, prefix: str, weights: dict[str, torch.Tensor], global_scale: Optional[torch.Tensor] = None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        from verl.workers.qat.kernel.nvfp4_scale import shared_sticky_nvfp4
 
-        global_scale = nvfp4_global_scale(*weights.values())
+        if global_scale is None:
+            global_scale, refresh = shared_sticky_nvfp4()(prefix, *weights.values())
+        else:
+            refresh = False
+        self._sticky_refresh = getattr(self, "_sticky_refresh", {})
+        self._sticky_refresh[prefix] = refresh
         names = list(weights)
         packed, scale = self._quantize(torch.cat([weights[name] for name in names]), global_scale)
         rows = [weights[name].shape[0] for name in names]
@@ -532,17 +539,6 @@ def dispatch_rollout_weight_quantizer(
             )
         return None
     ce_backend = getattr(getattr(rollout_config, "checkpoint_engine", None), "backend", None)
-    if ce_backend in {"delta_sharded", "vllm_sparse_nccl"}:
-        raise NotImplementedError(
-            f"checkpoint_engine.backend={ce_backend!r} does not support quantized rollouts: its steady-state "
-            "deltas bypass the trainer-side rollout weight quantizer"
-        )
-
-    if ce_backend == "sharded_p2p":
-        raise NotImplementedError(
-            f"checkpoint_engine.backend={ce_backend!r} does not support quantized rollouts: its shard "
-            "export bypasses the trainer-side rollout weight quantizer"
-        )
 
     quant_method = str(quantization_config.get("quant_method", "")).lower()
     per_token = quant_method == "compressed-tensors" and any(
@@ -580,4 +576,42 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
+    _mark_quantizer_sync(
+        quantizer, quantization_config, quant_method, ce_backend, getattr(rollout_config, "name", None)
+    )
     return quantizer
+
+
+_SHARD_BACKENDS = {"delta_sharded", "vllm_sparse_nccl", "sharded_p2p"}
+_BLOCK_DELTA_PRESETS = {"MXFP4", "MXFP8", "NVFP4"}
+
+
+def _mark_quantizer_sync(quantizer, quantization_config, quant_method: str, ce_backend, rollout_name) -> None:
+    """Record how a quantized rollout is allowed to sync, and reject layouts we cannot shard."""
+    passthrough = bool(getattr(quantizer, "passthrough", False))
+    presets: set[str] = set()
+    if quant_method == "compressed-tensors" and not passthrough:
+        presets = {preset for preset, _activation in filter(None, (_preset_of(scheme) for scheme in quantizer.schemes))}
+    elif "fp8" in quant_method and not passthrough:
+        presets = {"FP8_BLOCK"}
+    quantizer.quant_presets = presets
+    quantizer.supports_shard_quant = bool(presets)
+    quantizer.block_delta = bool(presets & _BLOCK_DELTA_PRESETS)
+    # vLLM DeepGEMM keeps canonical packed weights. SGLang trtllm and NVFP4 keep a CPU origin shard.
+    quantizer.live_layout = (
+        "canonical" if rollout_name == "vllm" and presets and presets <= {"MXFP4", "MXFP8"} else "origin"
+    )
+    if ce_backend in _SHARD_BACKENDS and passthrough:
+        raise NotImplementedError(
+            f"checkpoint_engine.backend={ce_backend!r} cannot shard-export this native mixed layout; "
+            "the full export is produced by Megatron-Bridge, not by a local block quantizer"
+        )
+    if (
+        ce_backend in {"delta_sharded", "vllm_sparse_nccl"}
+        and quantizer.supports_shard_quant
+        and not quantizer.block_delta
+    ):
+        raise NotImplementedError(
+            f"checkpoint_engine.backend={ce_backend!r} does not block-diff {sorted(presets)}; "
+            "FP8_BLOCK syncs as full quantized shards on sharded_p2p"
+        )
