@@ -30,7 +30,7 @@ from verl.utils.distributed.device import (
     get_torch_device,
     is_npu_available,
 )
-from verl.utils.distributed.net_utils import is_ipv6
+from verl.utils.distributed.net_utils import is_ipv6, is_valid_ipv6_address
 
 
 def set_numa_affinity():
@@ -221,3 +221,67 @@ def stateless_init_process_group(master_address, master_port, rank, world_size, 
 
     pynccl = PyNcclCommunicator(pg, device=device)
     return pynccl
+
+
+def patch_vllm_stateless_process_group_ipv6() -> None:
+    """Patch vLLM's ``StatelessProcessGroup.create`` to bind ``AF_INET6`` sockets for IPv6 hosts."""
+    try:
+        from vllm.distributed.utils import StatelessProcessGroup
+    except ImportError:
+        return
+
+    orig_create = getattr(StatelessProcessGroup, "create", None)
+    if orig_create is None or getattr(orig_create, "_verl_ipv6_patched", False):
+        return
+
+    import inspect
+    from functools import wraps
+
+    sig = inspect.signature(orig_create)
+    has_listen_socket = "listen_socket" in sig.parameters
+
+    @wraps(orig_create)
+    def _create_with_ipv6(*args: Any, **kwargs: Any) -> Any:
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        host = bound.arguments.get("host")
+        port = bound.arguments.get("port")
+        rank = bound.arguments.get("rank")
+        listen_socket = bound.arguments.get("listen_socket") if has_listen_socket else None
+
+        clean_host = host.strip("[]") if isinstance(host, str) else host
+        if isinstance(clean_host, str) and is_valid_ipv6_address(clean_host):
+            bound.arguments["host"] = clean_host
+            if rank == 0 and listen_socket is None:
+                sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind((clean_host, port))
+                    sock.listen()
+                    if has_listen_socket:
+                        bound.arguments["listen_socket"] = sock
+                        return orig_create(*bound.args, **bound.kwargs)
+                    store = create_tcp_store(
+                        host=clean_host,
+                        port=port,
+                        listen_socket=sock,
+                        world_size=bound.arguments["world_size"],
+                        is_master=True,
+                        timeout=timedelta(seconds=bound.arguments.get("store_timeout", 300)),
+                        use_libuv=False,
+                    )
+                    return StatelessProcessGroup(
+                        rank=rank,
+                        world_size=bound.arguments["world_size"],
+                        store=store,
+                        data_expiration_seconds=bound.arguments.get("data_expiration_seconds", 3600),
+                    )
+                except Exception:
+                    if sock.fileno() != -1:
+                        sock.close()
+                    raise
+
+        return orig_create(*bound.args, **bound.kwargs)
+
+    _create_with_ipv6._verl_ipv6_patched = True
+    StatelessProcessGroup.create = staticmethod(_create_with_ipv6)

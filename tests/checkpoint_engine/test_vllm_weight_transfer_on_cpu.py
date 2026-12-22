@@ -969,3 +969,55 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
         fp8_cfg, ek_excluded, hf_config=SimpleNamespace(text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
     )
     assert ek_excluded == {}
+
+
+def test_patch_vllm_stateless_process_group_ipv6(monkeypatch):
+    import socket
+
+    from verl.utils.distributed.distributed import patch_vllm_stateless_process_group_ipv6
+    from verl.utils.distributed.net_utils import get_free_port
+
+    calls = []
+
+    class _FakeStatelessPG:
+        @staticmethod
+        def create(
+            host: str,
+            port: int,
+            rank: int,
+            world_size: int,
+            data_expiration_seconds: int = 3600,
+            store_timeout: int = 300,
+            listen_socket: socket.socket | None = None,
+        ):
+            calls.append((host, port, rank, world_size, listen_socket))
+            if listen_socket is not None:
+                assert listen_socket.family == socket.AF_INET6
+                listen_socket.close()
+            return SimpleNamespace(host=host, port=port, rank=rank)
+
+    mod_vllm = types.ModuleType("vllm")
+    mod_dist = types.ModuleType("vllm.distributed")
+    mod_utils = types.ModuleType("vllm.distributed.utils")
+    mod_utils.StatelessProcessGroup = _FakeStatelessPG
+    monkeypatch.setitem(sys.modules, "vllm", mod_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", mod_dist)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.utils", mod_utils)
+
+    patch_vllm_stateless_process_group_ipv6()
+    wrapped = _FakeStatelessPG.create
+    patch_vllm_stateless_process_group_ipv6()
+    assert _FakeStatelessPG.create is wrapped
+
+    try:
+        v6_port, _ = get_free_port("::1")
+        _FakeStatelessPG.create(host="[::1]", port=v6_port, rank=0, world_size=2)
+    except OSError:
+        pytest.skip("IPv6 loopback not available in test environment")
+
+    _FakeStatelessPG.create(host="[::1]", port=v6_port, rank=1, world_size=2)
+    _FakeStatelessPG.create(host="127.0.0.1", port=29500, rank=0, world_size=2)
+
+    assert calls[0][0] == "::1" and calls[0][2] == 0 and calls[0][4] is not None
+    assert calls[1][0] == "::1" and calls[1][2] == 1 and calls[1][4] is None
+    assert calls[2][0] == "127.0.0.1" and calls[2][2] == 0 and calls[2][4] is None
