@@ -60,6 +60,8 @@ def scatter_quant_blocks_(
     scales: torch.Tensor,
     *,
     blocks_per_row: int,
+    block_rows: int = 1,
+    cols: int = 0,
 ) -> None:
     """Write ``qdata``/``scales`` for ``block_ids`` into row-major canonical storage."""
     if block_ids.numel() == 0:
@@ -67,11 +69,38 @@ def scatter_quant_blocks_(
     if live_qdata.ndim != 2 or live_scale.ndim != 2:
         raise ValueError("canonical quant scatter expects 2D packed weights and scales")
     width = int(qdata.shape[-1])
-    if live_qdata.shape[-1] != blocks_per_row * width:
-        raise ValueError(f"live packed cols {live_qdata.shape[-1]} != {blocks_per_row} blocks * {width} bytes")
     ids = block_ids.to(device=live_qdata.device, dtype=torch.int32)
+    if qdata.dtype == torch.uint8 and live_qdata.dtype != torch.uint8 and live_qdata.element_size() == 1:
+        qdata = qdata.view(live_qdata.dtype)
+    if scales.dtype == torch.uint8 and live_scale.dtype != torch.uint8:
+        scales = scales.view(live_scale.dtype)
     src_q = qdata.to(device=live_qdata.device, dtype=live_qdata.dtype).contiguous().view(-1, width)
     src_s = scales.to(device=live_scale.device, dtype=live_scale.dtype).contiguous().view(-1)
+    if block_rows > 1:
+        if width % block_rows:
+            raise ValueError(f"2D tile width {width} is not divisible by block_rows={block_rows}")
+        block_cols = width // block_rows
+        total_rows, total_cols = int(live_qdata.shape[0]), int(live_qdata.shape[1])
+        if cols and cols != total_cols:
+            raise ValueError(f"live cols {total_cols} != expected cols {cols}")
+        br = torch.div(ids.to(torch.int64), blocks_per_row, rounding_mode="floor")
+        bc = ids.to(torch.int64) - br * blocks_per_row
+        live_scale.view(-1, blocks_per_row)[br, bc] = src_s
+        tiles = src_q.view(-1, block_rows, block_cols)
+        if total_rows % block_rows == 0 and total_cols % block_cols == 0:
+            scale_rows = total_rows // block_rows
+            live_qdata.view(scale_rows, block_rows, blocks_per_row, block_cols).permute(0, 2, 1, 3)[br, bc] = tiles
+        else:
+            for k in range(int(ids.numel())):
+                r0 = int(br[k].item()) * block_rows
+                c0 = int(bc[k].item()) * block_cols
+                rh = min(block_rows, total_rows - r0)
+                cw = min(block_cols, total_cols - c0)
+                if rh > 0 and cw > 0:
+                    live_qdata[r0 : r0 + rh, c0 : c0 + cw].copy_(tiles[k, :rh, :cw])
+        return
+    if live_qdata.shape[-1] != blocks_per_row * width:
+        raise ValueError(f"live packed cols {live_qdata.shape[-1]} != {blocks_per_row} blocks * {width} bytes")
     use_triton = (
         triton is not None
         and live_qdata.is_cuda
@@ -94,7 +123,7 @@ def scatter_quant_blocks_(
         )
         return
     rows = torch.div(ids.to(torch.int64), blocks_per_row, rounding_mode="floor")
-    cols = ids.to(torch.int64) - rows * blocks_per_row
+    cols_idx = ids.to(torch.int64) - rows * blocks_per_row
     live = live_qdata.view(live_qdata.shape[0], blocks_per_row, width)
-    live[rows, cols] = src_q.view(-1, width)
-    live_scale.view(live_scale.shape[0], blocks_per_row)[rows, cols] = src_s
+    live[rows, cols_idx] = src_q.view(-1, width)
+    live_scale.view(live_scale.shape[0], blocks_per_row)[rows, cols_idx] = src_s

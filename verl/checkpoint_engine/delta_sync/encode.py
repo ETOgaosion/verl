@@ -71,6 +71,10 @@ class QuantBlockMeta:
     bytes_per_block: int
     scale_dtype: str
     layout: str
+    q_suffix: str = "weight_packed"
+    s_suffix: str = "weight_scale"
+    block_rows: int = 1
+    cols: int = 0
 
 
 def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:

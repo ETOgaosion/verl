@@ -146,8 +146,9 @@ def _compress_weight(
         from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = scheme.weights.block_structure
-        quantized, scale = fp8_quant(weight, (rows, cols))
-        return {"weight_scale": scale, "weight": quantized}
+        if weight.shape[-2] % rows == 0 and weight.shape[-1] % cols == 0:
+            quantized, scale = fp8_quant(weight, (rows, cols))
+            return {"weight_scale": scale, "weight": quantized}
 
     if is_supported_device and preset == ("MXFP8", None):
         from verl.workers.qat.kernel.fp8 import fp8_quant
@@ -456,6 +457,13 @@ class SGLangMxfp8WeightQuantizer:
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
         self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+        self.schemes = self.compressed_tensors.schemes
+
+    def _scheme_for(self, name: str, tensor: torch.Tensor) -> Optional["QuantizationScheme"]:
+        return self.compressed_tensors._scheme_for(name, tensor)
+
+    def _compressed_key(self, key: str) -> str:
+        return "weight_scale_inv" if key == "weight_scale" else key
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):
@@ -583,7 +591,7 @@ def dispatch_rollout_weight_quantizer(
 
 
 _SHARD_BACKENDS = {"delta_sharded", "vllm_sparse_nccl", "sharded_p2p"}
-_BLOCK_DELTA_PRESETS = {"MXFP4", "MXFP8", "NVFP4"}
+_BLOCK_DELTA_PRESETS = {"FP8_BLOCK", "MXFP4", "MXFP8", "NVFP4"}
 
 
 def _mark_quantizer_sync(quantizer, quantization_config, quant_method: str, ce_backend, rollout_name) -> None:
@@ -599,7 +607,7 @@ def _mark_quantizer_sync(quantizer, quantization_config, quant_method: str, ce_b
     quantizer.block_delta = bool(presets & _BLOCK_DELTA_PRESETS)
     # vLLM DeepGEMM keeps canonical packed weights. SGLang trtllm and NVFP4 keep a CPU origin shard.
     quantizer.live_layout = (
-        "canonical" if rollout_name == "vllm" and presets and presets <= {"MXFP4", "MXFP8"} else "origin"
+        "canonical" if rollout_name == "vllm" and presets and presets <= {"FP8_BLOCK", "MXFP4", "MXFP8"} else "origin"
     )
     if ce_backend in _SHARD_BACKENDS and passthrough:
         raise NotImplementedError(
@@ -611,7 +619,4 @@ def _mark_quantizer_sync(quantizer, quantization_config, quant_method: str, ce_b
         and quantizer.supports_shard_quant
         and not quantizer.block_delta
     ):
-        raise NotImplementedError(
-            f"checkpoint_engine.backend={ce_backend!r} does not block-diff {sorted(presets)}; "
-            "FP8_BLOCK syncs as full quantized shards on sharded_p2p"
-        )
+        raise NotImplementedError(f"checkpoint_engine.backend={ce_backend!r} does not block-diff {sorted(presets)}")

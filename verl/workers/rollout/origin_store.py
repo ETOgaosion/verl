@@ -39,8 +39,8 @@ class RolloutOriginStore:
         global_scale: Optional[float] = None,
     ) -> None:
         self._params[name] = {
-            "qdata": qdata.detach().to("cpu").contiguous(),
-            "scale": scale.detach().to("cpu").contiguous(),
+            "qdata": qdata.detach().to("cpu").clone().contiguous(),
+            "scale": scale.detach().to("cpu").clone().contiguous(),
             "global_scale": global_scale,
             "dirty": False,
         }
@@ -55,19 +55,30 @@ class RolloutOriginStore:
         rows: int,
         blocks_per_row: int,
         bytes_per_block: int,
+        block_rows: int = 1,
+        cols: int = 0,
     ) -> None:
+        from verl.workers.qat.kernel.quant_scatter import scatter_quant_blocks_
+
         rec = self._params.get(name)
         if rec is None:
             raise KeyError(f"origin store has no shard for {name}")
         if block_ids.numel() == 0:
             return
-        packed = rec["qdata"].view(rows, blocks_per_row, bytes_per_block)
-        scale = rec["scale"].view(rows, blocks_per_row)
-        ids = block_ids.to(dtype=torch.int64, device="cpu")
-        row = torch.div(ids, blocks_per_row, rounding_mode="floor")
-        block = ids - row * blocks_per_row
-        packed[row, block] = qdata.detach().to("cpu").view(-1, bytes_per_block)
-        scale[row, block] = scales.detach().to(device="cpu", dtype=scale.dtype).view(-1)
+        total_cols = cols or (blocks_per_row * bytes_per_block)
+        scale_rows = (rows + block_rows - 1) // block_rows
+        live_q = rec["qdata"].view(rows, total_cols)
+        live_s = rec["scale"].view(scale_rows, blocks_per_row)
+        scatter_quant_blocks_(
+            live_q,
+            live_s,
+            block_ids,
+            qdata,
+            scales,
+            blocks_per_row=blocks_per_row,
+            block_rows=block_rows,
+            cols=total_cols,
+        )
         rec["dirty"] = True
 
     def dirty_names(self) -> list[str]:

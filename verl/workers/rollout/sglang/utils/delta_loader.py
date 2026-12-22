@@ -133,6 +133,8 @@ def _prime_origin_from_dense(model: torch.nn.Module, params: list[dict], values:
             continue
         if name.endswith(".weight_packed"):
             grouped.setdefault(name[: -len("weight_packed")], {})["qdata"] = tensor
+        elif name.endswith(".weight_scale_inv"):
+            grouped.setdefault(name[: -len("weight_scale_inv")], {})["scale"] = tensor
         elif name.endswith(".weight_scale"):
             grouped.setdefault(name[: -len("weight_scale")], {})["scale"] = tensor
         elif name.endswith(".weight") and (not tensor.is_floating_point() or tensor.element_size() == 1):
@@ -167,8 +169,10 @@ def _apply_quant_blocks(model: torch.nn.Module, spec: dict, positions: torch.Ten
         scales = values[block["scale_start"] : block["scale_end"]].view(getattr(torch, block["scale_dtype"]))
         prefix = block["name"]
         if block["layout"] == "canonical":
-            packed_name = prefix if prefix.endswith("weight") else f"{prefix}weight_packed"
-            scale_name = f"{prefix}weight_scale"
+            q_suffix = block.get("q_suffix", "weight_packed")
+            s_suffix = block.get("s_suffix", "weight_scale")
+            packed_name = prefix if prefix.endswith("weight") else f"{prefix}{q_suffix}"
+            scale_name = f"{prefix}{s_suffix}"
             if packed_name not in live or scale_name not in live:
                 raise KeyError(f"canonical quant block update could not find {packed_name} and {scale_name}")
             scatter_quant_blocks_(
@@ -178,6 +182,8 @@ def _apply_quant_blocks(model: torch.nn.Module, spec: dict, positions: torch.Ten
                 qdata,
                 scales,
                 blocks_per_row=block["blocks_per_row"],
+                block_rows=block.get("block_rows", 1),
+                cols=block.get("cols", 0),
             )
             continue
         origin_used = True
@@ -191,6 +197,8 @@ def _apply_quant_blocks(model: torch.nn.Module, spec: dict, positions: torch.Ten
             rows=block["rows"],
             blocks_per_row=block["blocks_per_row"],
             bytes_per_block=block["bytes_per_block"],
+            block_rows=block.get("block_rows", 1),
+            cols=block.get("cols", 0),
         )
     if origin_used:
         _refit_dirty_origin(model, store)

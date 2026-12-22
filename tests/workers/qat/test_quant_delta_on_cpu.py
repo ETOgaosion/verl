@@ -370,3 +370,319 @@ def test_vllm_sparse_nccl_preserves_mxfp8_dtypes_and_names(monkeypatch):
     assert steady["q.weight"].values.dtype == torch.float8_e4m3fn
     assert steady["q.weight_scale"].values.dtype == torch.uint8
     assert steady["norm.weight"].values.dtype == torch.bfloat16
+
+
+def test_fp8_block_2d_tile_diff_scatter_and_vllm_sparse_push(monkeypatch):
+    import asyncio
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    from verl.workers.engine.spec import BlockPlacement
+    from verl.workers.rollout.origin_store import RolloutOriginStore
+
+    # 1. Edge-clipped FP8_BLOCK matrix (e.g. 576 x 256 -> 5 x 2 tiles of 128x128)
+    w0 = torch.zeros(576, 256, dtype=torch.float8_e4m3fn)
+    s0 = torch.ones((5, 2), dtype=torch.float32)
+    snaps = {}
+    shards0 = [
+        ("kv.weight", w0, ShardSpec(full_shape=(576, 256), place=0)),
+        ("kv.weight_scale_inv", s0, ShardSpec(full_shape=(5, 2), place=0)),
+    ]
+    diff_quant_export(shards0, snaps, layout="canonical")
+
+    w1 = w0.clone()
+    w1[520, 140] = 2.0  # Tile (4, 1) -> global block_id = 4*2 + 1 = 9
+    s1 = s0.clone()
+    s1[4, 1] = 3.5
+    vote, patches, dpatches = diff_quant_export(
+        [
+            ("kv.weight", w1, ShardSpec(full_shape=(576, 256), place=0)),
+            ("kv.weight_scale_inv", s1, ShardSpec(full_shape=(5, 2), place=0)),
+        ],
+        snaps,
+        layout="canonical",
+    )
+    assert not vote.refresh and vote.aligned and not dpatches
+    assert len(patches) == 1
+    p = patches[0]
+    assert p.block_rows == 128 and p.cols == 256
+    assert p.s_suffix == "weight_scale_inv"
+    assert p.block_ids.tolist() == [9]
+
+    # Canonical scatter + OriginStore round-trip
+    live_q = torch.zeros(576, 256, dtype=torch.float8_e4m3fn)
+    live_s = torch.ones(5, 2, dtype=torch.float32)
+    scatter_quant_blocks_(live_q, live_s, p.block_ids, p.qdata, p.scales, blocks_per_row=2, block_rows=128, cols=256)
+    assert float(live_q[520, 140]) == 2.0
+    assert float(live_s[4, 1]) == 3.5
+
+    store = RolloutOriginStore()
+    store.prime("kv.", w0, s0)
+    flush = assemble_quant_flush(patches)
+    meta = flush.blocks[0]
+    store.apply_blocks(
+        "kv.",
+        flush.positions_cpu.view(torch.int32)[meta.block_ids_start : meta.block_ids_end],
+        flush.values_gpu[meta.qdata_start : meta.qdata_end].view(-1, meta.bytes_per_block),
+        flush.values_gpu[meta.scale_start : meta.scale_end].view(torch.float32),
+        rows=meta.rows,
+        blocks_per_row=meta.blocks_per_row,
+        bytes_per_block=meta.bytes_per_block,
+        block_rows=meta.block_rows,
+        cols=meta.cols,
+    )
+    assert float(store.get("kv.")["qdata"][520, 140]) == 2.0
+    assert float(store.get("kv.")["scale"][4, 1]) == 3.5
+
+    # 2. Column-sharded RowParallel TP>1 FP8_BLOCK rank-1 tile coordinates
+    # Full (256, 256) -> 2x2 tiles; rank 1 holds cols [128:256]
+    r1_w0 = torch.zeros(256, 128, dtype=torch.float8_e4m3fn)
+    r1_s0 = torch.ones((2, 1), dtype=torch.float32)
+    r1_snaps = {}
+    diff_quant_export(
+        [
+            ("o.weight", r1_w0, ShardSpec((256, 256), place=BlockPlacement((256, 128), (0, 128), (256, 256)))),
+            ("o.weight_scale_inv", r1_s0, ShardSpec((2, 2), place=BlockPlacement((2, 1), (0, 1), (2, 2)))),
+        ],
+        r1_snaps,
+        layout="canonical",
+    )
+    r1_w1 = r1_w0.clone()
+    r1_w1[130, 5] = 1.5  # local tile (1, 0) -> global tile (1, 1) -> id = 1*2 + 1 = 3
+    vote2, patches2, _ = diff_quant_export(
+        [
+            ("o.weight", r1_w1, ShardSpec((256, 256), place=BlockPlacement((256, 128), (0, 128), (256, 256)))),
+            ("o.weight_scale_inv", r1_s0, ShardSpec((2, 2), place=BlockPlacement((2, 1), (0, 1), (2, 2)))),
+        ],
+        r1_snaps,
+        layout="canonical",
+    )
+    assert vote2.aligned and patches2[0].block_ids.tolist() == [3]
+
+    # 3. vLLM sparse_nccl pushes exact 2D byte indices + weight_scale_inv
+    @dataclass
+    class _SparseWeightPatch:
+        name: str
+        indices: torch.Tensor
+        values: torch.Tensor
+        full_shape: tuple[int, ...]
+
+    @dataclass
+    class _SparseNCCLTrainerInitInfo:
+        master_address: str
+        master_port: int
+        world_size: int
+        rank: int
+
+    chunks = []
+
+    class _FakeTrainerEngine:
+        def send_weight_chunk(self, ps):
+            chunks.append(list(ps))
+
+    class _FakeFactory:
+        @classmethod
+        def trainer_init(cls, init_info, *, client, source=None):
+            return _FakeTrainerEngine()
+
+    mod_wt = types.ModuleType("vllm.distributed.weight_transfer")
+    mod_wt.WeightTransferTrainerFactory = _FakeFactory
+    mod_base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    mod_base.WeightSource = object
+    mod_base._dtensor_layout = None
+    mod_sparse = types.ModuleType("vllm.distributed.weight_transfer.sparse_nccl_engine")
+    mod_sparse.SparseNCCLTrainerInitInfo = _SparseNCCLTrainerInitInfo
+    mod_sparse.SparseWeightPatch = _SparseWeightPatch
+    for n, m in [
+        ("vllm", types.ModuleType("vllm")),
+        ("vllm.distributed", types.ModuleType("vllm.distributed")),
+        ("vllm.distributed.weight_transfer", mod_wt),
+        ("vllm.distributed.weight_transfer.base", mod_base),
+        ("vllm.distributed.weight_transfer.sparse_nccl_engine", mod_sparse),
+    ]:
+        monkeypatch.setitem(sys.modules, n, m)
+    monkeypatch.setitem(sys.modules, "ray", types.ModuleType("ray"))
+    monkeypatch.setitem(sys.modules, "verl.utils.ray_utils", types.ModuleType("verl.utils.ray_utils"))
+    sys.modules["verl.utils.ray_utils"].get_free_port = lambda ip: (29500, None)
+    monkeypatch.setitem(sys.modules, "verl.checkpoint_engine.base", types.ModuleType("verl.checkpoint_engine.base"))
+
+    class _CE:
+        pass
+
+    class _Reg:
+        @staticmethod
+        def register(_name):
+            return lambda cls: cls
+
+    sys.modules["verl.checkpoint_engine.base"].CheckpointEngine = _CE
+    sys.modules["verl.checkpoint_engine.base"].CheckpointEngineRegistry = _Reg
+    mod_dce = types.ModuleType("verl.checkpoint_engine.delta_checkpoint_engine")
+    mod_dce._GatherQueue = object
+    monkeypatch.setitem(sys.modules, "verl.checkpoint_engine.delta_checkpoint_engine", mod_dce)
+
+    import importlib
+
+    import verl.checkpoint_engine.vllm_weight_transfer as vwt
+
+    vwt = importlib.reload(vwt)
+
+    class _FakeClient:
+        total_workers = 1
+        replica_world_sizes = [1]
+
+        def start_weight_update(self):
+            pass
+
+        def finish_weight_update(self):
+            pass
+
+    class _Quantizer:
+        block_delta = True
+        live_layout = "canonical"
+
+        def _scheme_for(self, name, tensor):
+            return None
+
+    class _FakeEngine:
+        _rollout_weight_quantizer = _Quantizer()
+
+        def __init__(self):
+            self.w = w0.clone()
+            self.s = s0.clone()
+
+        def get_per_tensor_param(self, **kwargs):
+            return iter([("kv.weight", self.w), ("kv.weight_scale_inv", self.s)]), None
+
+        def get_per_tensor_param_shard(self, **kwargs):
+            return iter(
+                [
+                    ("kv.weight", self.w, ShardSpec((576, 256), place=0)),
+                    ("kv.weight_scale_inv", self.s, ShardSpec((5, 2), place=0)),
+                ]
+            ), None
+
+    monkeypatch.setattr(vwt, "_broadcast_rendezvous_endpoint", lambda rank: ("127.0.0.1", 29500))
+    ce = vwt.VLLMWeightTransferCheckpointEngine(bucket_size=64 << 20, is_master=True, rollout_dtype=torch.bfloat16)
+    ce.vllm_backend = "sparse_nccl"
+    ce._client = _FakeClient()
+    eng = _FakeEngine()
+    asyncio.run(ce.send_weights(eng, global_steps=0))
+    chunks.clear()
+    eng.w = w1.clone()
+    eng.s = s1.clone()
+    asyncio.run(ce.send_weights(eng, global_steps=1))
+    pushed = {sp.name: sp for sp in chunks[0]}
+    assert set(pushed) == {"kv.weight", "kv.weight_scale_inv"}
+    # Edge tile (4, 1) has height 64 (=576-512) and width 128 -> 64*128 = 8192 bytes
+    assert pushed["kv.weight"].indices.numel() == 64 * 128
+    dst_q = w0.clone()
+    dst_q.view(torch.uint8).view(-1).index_copy_(
+        0, pushed["kv.weight"].indices.long(), pushed["kv.weight"].values.view(torch.uint8)
+    )
+    assert float(dst_q[520, 140]) == 2.0
+    assert pushed["kv.weight_scale_inv"].indices.tolist() == [9]
+    dst_s = s0.clone()
+    dst_s.view(-1).index_copy_(0, pushed["kv.weight_scale_inv"].indices.long(), pushed["kv.weight_scale_inv"].values)
+    assert float(dst_s[4, 1]) == 3.5
+
+
+def test_3d_moe_and_row_parallel_multi_run_quant_export(monkeypatch):
+    from verl.workers.engine.spec import BlockPlacement
+    from verl.workers.qat import quant_delta as qd
+
+    monkeypatch.setattr(qd, "_preset_of_weight", lambda q, name, mat: "MXFP8")
+    monkeypatch.setattr(
+        qd,
+        "_quantize_matrix",
+        lambda preset, mat, gs: {
+            "weight": mat.to(torch.float8_e4m3fn),
+            "weight_scale": torch.full((mat.shape[0], mat.shape[1] // 32), 127, dtype=torch.uint8),
+        },
+    )
+
+    class _Q:
+        def _compressed_key(self, k):
+            return "weight_scale_inv" if k == "weight_scale" else k
+
+    # 1. 3D stacked MoE identity shard (VeOmni EP=2, rank 1 owns expert 1 of 2; gate_up_proj [2, 4, 64])
+    local_e1 = torch.arange(1 * 4 * 64, dtype=torch.bfloat16).reshape(1, 4, 64)
+    gen = [
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            local_e1.reshape(-1),
+            ShardSpec(
+                full_shape=(2, 4, 64),
+                place=BlockPlacement((1, 4, 64), (1, 0, 0), (2, 4, 64)),
+                contributes=True,
+            ),
+        )
+    ]
+    out = list(qd.iter_quantized_identity_shards(gen, _Q()))
+    by_name = {n: (t, sp) for n, t, sp in out}
+    # Expert 0 non-contributing, Expert 1 contributing for both gate_proj and up_proj
+    assert not by_name["model.layers.0.mlp.experts.0.gate_proj.weight"][1].contributes
+    assert by_name["model.layers.0.mlp.experts.1.gate_proj.weight"][1].contributes
+    assert by_name["model.layers.0.mlp.experts.1.up_proj.weight"][1].contributes
+    assert "model.layers.0.mlp.experts.1.gate_proj.weight_scale_inv" in by_name
+    assert by_name["model.layers.0.mlp.experts.1.gate_proj.weight"][0].shape == (2, 64)
+
+    # 2. Megatron HF slot export: RowParallel TP=2 multi-run 2D weight + 3D grouped MoE down_proj
+    # Full o_proj is (2, 64); rank 1 owns cols [32:64] -> 2 runs of length 32 at stride 64
+    o_vals = torch.ones(64, dtype=torch.bfloat16)
+    d_vals = torch.ones(2 * 64, dtype=torch.bfloat16)
+    # counts for o_proj: 2 runs * 32 = 64 elems at hf indices [32..63, 96..127]
+    o_idx = torch.cat([torch.arange(32, 64), torch.arange(96, 128)]).to(torch.int32)
+    # down_proj [2, 2, 64]: expert 1 only -> hf indices [128..255]
+    d_idx = torch.arange(128, 256, dtype=torch.int32)
+    records = [
+        (
+            "o_proj",
+            [("model.layers.0.self_attn.o_proj.weight", (2, 64))],
+            "bfloat16",
+            torch.tensor([64]),
+            o_idx,
+            o_vals,
+            None,
+        ),
+        (
+            "down_proj",
+            [("model.layers.0.mlp.experts.down_proj", (2, 2, 64))],
+            "bfloat16",
+            torch.tensor([128]),
+            d_idx,
+            d_vals,
+            None,
+        ),
+    ]
+    hf_out = list(qd.iter_quantized_hf_slots(records, _Q()))
+    snaps = {}
+    diff_quant_export(hf_out, snaps, layout="canonical")
+    # Modify o_proj row 1 col 0 of rank-1 shard -> global row 1, global block col 1 -> id = 1*2 + 1 = 3
+    o_vals2 = o_vals.clone()
+    o_vals2[32] = 3.0
+    records2 = [
+        (
+            "o_proj",
+            [("model.layers.0.self_attn.o_proj.weight", (2, 64))],
+            "bfloat16",
+            torch.tensor([64]),
+            o_idx,
+            o_vals2,
+            None,
+        ),
+        (
+            "down_proj",
+            [("model.layers.0.mlp.experts.down_proj", (2, 2, 64))],
+            "bfloat16",
+            torch.tensor([128]),
+            d_idx,
+            d_vals,
+            None,
+        ),
+    ]
+    vote, patches, _ = diff_quant_export(list(qd.iter_quantized_hf_slots(records2, _Q())), snaps, layout="canonical")
+    assert vote.aligned and len(patches) == 1
+    assert patches[0].name == "model.layers.0.self_attn.o_proj."
+    assert patches[0].s_suffix == "weight_scale_inv"
+    assert patches[0].block_ids.tolist() == [3]

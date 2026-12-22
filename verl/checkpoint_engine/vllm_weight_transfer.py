@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 from collections.abc import Iterator, Mapping
 from functools import cached_property, lru_cache
@@ -25,6 +27,8 @@ import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 from verl.utils.distributed.net_utils import get_free_port
+
+logger = logging.getLogger(__name__)
 
 try:
     from vllm.distributed.weight_transfer.base import WeightSource as _WeightSourceBase
@@ -499,6 +503,8 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             if not self.skip_seed:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
                     _seed_tensor(name, tensor)
+                if total_elems > 0:
+                    self._seeded_total_elems = total_elems
             if block_delta:
                 from verl.workers.qat.quant_delta import diff_quant_export, iter_quantized_export
 
@@ -525,35 +531,63 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 self._quant_snaps,
                 layout=getattr(quantizer, "live_layout", "origin"),
             )
-            patches = gather_patches(patches)
-            dense_patches = gather_dense_patches(dense_patches)
-            use_raw = reduce_vote(vote) or any(patch.layout != "canonical" for patch in patches)
+            use_raw = reduce_vote(vote) or getattr(quantizer, "live_layout", "origin") != "canonical"
             if use_raw:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
                     _seed_tensor(name, tensor)
-            elif is_sender:
+            else:
+                patches = gather_patches(patches)
+                dense_patches = gather_dense_patches(dense_patches)
+            if not use_raw and is_sender:
                 seen_quant: set[str] = set()
                 for patch in patches:
+                    block_rows = getattr(patch, "block_rows", 1)
+                    cols = getattr(patch, "cols", 0) or (patch.blocks_per_row * patch.bytes_per_block)
+                    scale_rows = math.ceil(patch.rows / block_rows)
                     if patch.name not in seen_quant:
                         seen_quant.add(patch.name)
-                        total_elems += patch.rows * patch.blocks_per_row * (patch.bytes_per_block + 1)
+                        total_elems += patch.rows * cols + scale_rows * patch.blocks_per_row
                     width = patch.bytes_per_block
                     ids = patch.block_ids.to(torch.int64)
-                    byte_ids = (ids.unsqueeze(1) * width + torch.arange(width, device=ids.device)).reshape(-1)
+                    if block_rows == 1:
+                        byte_ids = (ids.unsqueeze(1) * width + torch.arange(width, device=ids.device)).reshape(-1)
+                        q_vals = patch.qdata.reshape(-1)
+                    else:
+                        block_cols = width // block_rows
+                        idx_dtype = torch.int32 if patch.rows * cols < _SPARSE_INDEX_LIMIT else torch.int64
+                        ids_t = ids.to(idx_dtype)
+                        br = torch.div(ids_t, patch.blocks_per_row, rounding_mode="floor")
+                        bc = ids_t - br * patch.blocks_per_row
+                        r = (
+                            br[:, None, None] * block_rows
+                            + torch.arange(block_rows, dtype=idx_dtype, device=ids.device)[None, :, None]
+                        )
+                        c = (
+                            bc[:, None, None] * block_cols
+                            + torch.arange(block_cols, dtype=idx_dtype, device=ids.device)[None, None, :]
+                        )
+                        if patch.rows % block_rows == 0 and cols % block_cols == 0:
+                            byte_ids = (r * cols + c).reshape(-1)
+                            q_vals = patch.qdata.reshape(-1)
+                        else:
+                            mask = (r < patch.rows) & (c < cols)
+                            byte_ids = (r * cols + c)[mask]
+                            q_vals = patch.qdata.view(-1, block_rows, block_cols)[mask]
                     packed_name = (
                         patch.name
                         if patch.name.endswith("weight")
                         else f"{patch.name}{getattr(patch, 'q_suffix', 'weight_packed')}"
                     )
+                    scale_name = f"{patch.name}{getattr(patch, 's_suffix', 'weight_scale')}"
                     _push(
                         packed_name,
-                        (patch.rows, patch.blocks_per_row * width),
+                        (patch.rows, cols),
                         byte_ids.to(torch.int32),
-                        patch.qdata.reshape(-1),
+                        q_vals,
                     )
                     _push(
-                        f"{patch.name}weight_scale",
-                        (patch.rows, patch.blocks_per_row),
+                        scale_name,
+                        (scale_rows, patch.blocks_per_row),
                         ids.to(torch.int32),
                         patch.scales.reshape(-1),
                     )
@@ -606,10 +640,21 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             self._client.finish_weight_update()
         if not total_elems:
             return None
+        denom = getattr(self, "_seeded_total_elems", 0) or total_elems
+        changed_ratio = changed_elems / denom
+        payload_mbytes = wire_bytes / (1 << 20)
+        logger.info(
+            "vllm_sparse_nccl sync: block_delta=%s changed_ratio=%.4f changed_elems=%d payload_mbytes=%.2f flushes=%d",
+            block_delta,
+            changed_ratio,
+            changed_elems,
+            payload_mbytes,
+            flushes,
+        )
         return {
-            "checkpoint_engine/changed_ratio": changed_elems / total_elems,
+            "checkpoint_engine/changed_ratio": changed_ratio,
             "checkpoint_engine/changed_elems": float(changed_elems),
-            "checkpoint_engine/payload_mbytes": wire_bytes / (1 << 20),
+            "checkpoint_engine/payload_mbytes": payload_mbytes,
             "checkpoint_engine/flushes": float(flushes),
         }
 
