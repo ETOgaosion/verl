@@ -463,6 +463,9 @@ def _patched_load_checkpoint_weight_patches(
 def install_sparse_nccl_patches() -> None:
     """Patch vLLM's SparseNCCLWeightTransferEngine and checkpoint_weight_patch for FP8 / quantized updates."""
     global _SPARSE_NCCL_PATCHED
+    from verl.utils.distributed.distributed import patch_vllm_pynccl_e8m0_dtype
+
+    patch_vllm_pynccl_e8m0_dtype()
     if _SPARSE_NCCL_PATCHED:
         return
 

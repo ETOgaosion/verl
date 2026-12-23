@@ -516,3 +516,42 @@ def test_sparse_nccl_uint8_and_e8m0_masked_sparse_updates():
         expected_w1 = torch.tensor([[0x10, 0x20], [0xAA, 0x40]], dtype=torch.uint8)
         assert torch.equal(model.touched_moe.w13.data, torch.cat([expected_w1, w3_0], dim=0).bitwise_xor(0x0F))
         assert model.touched_moe.w13_scale.data.view(torch.uint8).reshape(-1).tolist() == [120, 121, 122, 129]
+
+
+def test_patch_vllm_pynccl_e8m0_dtype():
+    import functools
+
+    from verl.utils.distributed.distributed import patch_vllm_pynccl_e8m0_dtype
+
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0 is None:
+        return
+
+    class _FakeNcclDataTypeEnum:
+        ncclUint8 = 1
+        ncclFloat32 = 7
+
+        @classmethod
+        @functools.lru_cache(maxsize=1)
+        def _torch_to_nccl_map(cls):
+            return {torch.uint8: cls.ncclUint8, torch.float32: cls.ncclFloat32}
+
+        @classmethod
+        def from_torch(cls, dtype):
+            val = cls._torch_to_nccl_map().get(dtype)
+            if val is None:
+                raise ValueError(f"Unsupported dtype {dtype}")
+            return val
+
+    fake_wrapper = types.ModuleType("vllm.distributed.device_communicators.pynccl_wrapper")
+    fake_wrapper.ncclDataTypeEnum = _FakeNcclDataTypeEnum
+    fake_mods = {
+        "vllm": types.ModuleType("vllm"),
+        "vllm.distributed": types.ModuleType("vllm.distributed"),
+        "vllm.distributed.device_communicators": types.ModuleType("vllm.distributed.device_communicators"),
+        "vllm.distributed.device_communicators.pynccl_wrapper": fake_wrapper,
+    }
+    with patch.dict(sys.modules, fake_mods):
+        patch_vllm_pynccl_e8m0_dtype()
+        assert _FakeNcclDataTypeEnum.from_torch(e8m0) == _FakeNcclDataTypeEnum.ncclUint8
+        assert _FakeNcclDataTypeEnum.from_torch(torch.float32) == _FakeNcclDataTypeEnum.ncclFloat32

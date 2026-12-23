@@ -285,3 +285,35 @@ def patch_vllm_stateless_process_group_ipv6() -> None:
 
     _create_with_ipv6._verl_ipv6_patched = True
     StatelessProcessGroup.create = staticmethod(_create_with_ipv6)
+
+
+def patch_vllm_pynccl_e8m0_dtype() -> None:
+    """Map ``torch.float8_e8m0fnu`` to ``ncclUint8`` in vLLM's pynccl wrapper.
+
+    vLLM's ``ncclDataTypeEnum._torch_to_nccl_map`` omits ``float8_e8m0fnu``
+    (UE8M0 scales in DeepSeek-V4 MXFP4/FP8), even though raw NCCL broadcast
+    transfers opaque bytes identically to ``ncclUint8``.
+    """
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0 is None:
+        return
+    try:
+        from vllm.distributed.device_communicators.pynccl_wrapper import ncclDataTypeEnum
+    except ImportError:
+        return
+
+    if e8m0 in ncclDataTypeEnum._torch_to_nccl_map():
+        return
+
+    import functools
+
+    orig_map = ncclDataTypeEnum._torch_to_nccl_map
+
+    @classmethod
+    @functools.lru_cache(maxsize=1)
+    def _patched_torch_to_nccl_map(cls) -> dict[torch.dtype, int]:
+        mapping = dict(orig_map())
+        mapping.setdefault(e8m0, cls.ncclUint8)
+        return mapping
+
+    ncclDataTypeEnum._torch_to_nccl_map = _patched_torch_to_nccl_map

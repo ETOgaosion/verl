@@ -452,9 +452,13 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
         from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
 
-        from verl.utils.distributed.distributed import patch_vllm_stateless_process_group_ipv6
+        from verl.utils.distributed.distributed import (
+            patch_vllm_pynccl_e8m0_dtype,
+            patch_vllm_stateless_process_group_ipv6,
+        )
 
         patch_vllm_stateless_process_group_ipv6()
+        patch_vllm_pynccl_e8m0_dtype()
 
         rank, world_size = _dist_rank_world()
         source = None

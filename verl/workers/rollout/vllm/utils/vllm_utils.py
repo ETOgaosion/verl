@@ -233,6 +233,10 @@ class vLLMColocateWorkerExtension:
             nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
         weight_transfer_config = getattr(vllm_config, "weight_transfer_config", None)
+        if weight_transfer_config is not None:
+            from verl.utils.distributed.distributed import patch_vllm_pynccl_e8m0_dtype
+
+            patch_vllm_pynccl_e8m0_dtype()
         if getattr(weight_transfer_config, "backend", None) == "sparse_nccl":
             from verl.workers.rollout.vllm.patch.sparse_nccl_patch import install_sparse_nccl_patches
 
