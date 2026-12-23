@@ -495,6 +495,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         pending_bytes = flushes = changed_elems = total_elems = wire_bytes = 0
         started = False
         hf_config = getattr(getattr(engine, "model_config", None), "hf_config", None)
+        send_device = getattr(getattr(trainer_engine, "model_update_group", None), "device", None)
 
         def _push(name: str, shape: tuple[int, ...], indices: torch.Tensor, values: torch.Tensor) -> None:
             nonlocal pending_bytes, flushes, changed_elems, wire_bytes, started
@@ -515,7 +516,14 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     pending.clear()
                     pending_bytes = 0
                     flushes += 1
-                pending.append(SparseWeightPatch(name=name, indices=indices[s:e], values=values[s:e], full_shape=shape))
+                idx_chunk = indices[s:e]
+                val_chunk = values[s:e]
+                if send_device is not None:
+                    if idx_chunk.device != send_device:
+                        idx_chunk = idx_chunk.to(device=send_device)
+                    if val_chunk.device != send_device:
+                        val_chunk = val_chunk.to(device=send_device)
+                pending.append(SparseWeightPatch(name=name, indices=idx_chunk, values=val_chunk, full_shape=shape))
                 pending_bytes += pb
 
         def _seed(name: str, tensor: torch.Tensor) -> None:
