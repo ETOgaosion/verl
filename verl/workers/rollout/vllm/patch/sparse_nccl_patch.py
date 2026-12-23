@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from typing import Any
@@ -319,7 +320,7 @@ def _load_weights_with_explicit_mask(
             return destination
         if state is not None:
             state.on_copy_destination(destination, original_copy)
-        if destination.dtype.itemsize == 1:
+        if destination.dtype.itemsize == 1 and source.dtype.itemsize == 1:
             dst_u8 = _as_uint8_view(destination)
             src_u8 = _as_uint8_view(source.to(device=destination.device))
             torch.where(mask, src_u8, dst_u8, out=dst_u8)
@@ -341,12 +342,46 @@ def _load_weights_with_explicit_mask(
         torch.Tensor.copy_ = original_copy  # type: ignore[method-assign]
 
 
+def _validate_patch_structure_any_dtype(patch: Any) -> int:
+    """Validate patch structure without vLLM's floating-point-only restriction.
+
+    vLLM's stock ``_validate_patch_structure`` rejects non-floating dtypes
+    (e.g. uint8 packed FP4 weights, int32 router tables like DeepSeek-V4's
+    ``tid2eid``) because its stock path uses NaN as the unchanged sentinel.
+    Our masked replay path handles all dtypes safely.
+    """
+    if not patch.name:
+        raise ValueError("Checkpoint weight name must be non-empty")
+    if not isinstance(patch.dtype, torch.dtype):
+        raise TypeError(f"{patch.name}: dtype must be a torch.dtype")
+    if any(dim < 0 for dim in patch.shape):
+        raise ValueError(f"{patch.name}: shape dimensions must be non-negative")
+    if patch.values.ndim != 1:
+        raise ValueError(f"{patch.name}: patch values must be a 1D tensor")
+
+    numel = math.prod(patch.shape)
+    if patch.indices is None:
+        if patch.values.numel() != numel:
+            raise ValueError(
+                f"{patch.name}: dense patch has {patch.values.numel()} values for a {numel}-element tensor"
+            )
+        return numel
+
+    if patch.indices.ndim != 1:
+        raise ValueError(f"{patch.name}: sparse patch indices must be a 1D tensor")
+    if patch.indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"{patch.name}: sparse patch indices must be int32 or int64")
+    if patch.indices.numel() != patch.values.numel():
+        raise ValueError(f"{patch.name}: sparse indices and values must have matching lengths")
+    return numel
+
+
 def _validate_sparse_patches_any_dtype(
     patches: list[Any],
     patch_numels: list[int],
     validate_unique_indices: bool,
 ) -> None:
-    """Validate sparse patch shapes, bounds, and optional uniqueness for all dtypes including uint8/e8m0."""
+    """Validate sparse patch shapes, bounds, and optional uniqueness for all dtypes including uint8/e8m0/int."""
     for patch, numel in zip(patches, patch_numels, strict=True):
         idx = patch.indices
         vals = patch.values
@@ -368,13 +403,11 @@ def _patched_load_checkpoint_weight_patches(
     max_chunk_bytes: int = 512 << 20,
     validate_unique_indices: bool = True,
 ) -> set[str]:
-    from vllm.model_executor.model_loader import checkpoint_weight_patch as cwp
-
     if max_chunk_bytes <= 0:
         raise ValueError("max_chunk_bytes must be positive")
 
     patch_list = list(patches)
-    patch_numels = [cwp._validate_patch_structure(patch) for patch in patch_list]
+    patch_numels = [_validate_patch_structure_any_dtype(patch) for patch in patch_list]
     sparse_flags = {patch.indices is not None for patch in patch_list}
     if len(sparse_flags) > 1:
         raise ValueError("Dense and sparse checkpoint patches cannot be mixed")

@@ -78,6 +78,12 @@ def _fake_vllm_modules():
         return hasattr(model, "_ckpt_owner")
 
     def _validate_patch_structure(patch_obj: _FakePatch) -> int:
+        # Mirror vLLM's stock check that rejects non-floating sparse patches.
+        if patch_obj.indices is not None and not patch_obj.dtype.is_floating_point:
+            raise TypeError(
+                f"{patch_obj.name}: sparse checkpoint patches require a floating dtype "
+                "because NaN is the unchanged-value sentinel"
+            )
         return math.prod(patch_obj.shape)
 
     def _validate_sparse_patches(patches, max_chunk_bytes, validate_unique_indices):
@@ -306,13 +312,13 @@ def test_sparse_nccl_quantized_step0_and_partial_sparse_updates():
         env.snc.load_checkpoint_weight_patches(
             model,
             [
-                _FakePatch("qkv_proj.q_proj.weight", torch.float8_e4m3fn, (2, 2), q0),
-                _FakePatch("qkv_proj.k_proj.weight", torch.float8_e4m3fn, (2, 2), k0),
-                _FakePatch("qkv_proj.v_proj.weight", torch.float8_e4m3fn, (2, 2), v0),
-                _FakePatch("qkv_proj.weight_scale_inv", torch.float32, (1, 1), torch.tensor([[5.0]])),
-                _FakePatch("clean_proj.weight", torch.float8_e4m3fn, (2, 2), c0),
-                _FakePatch("clean_proj.weight_scale_inv", torch.float32, (1, 1), torch.tensor([[9.0]])),
-                _FakePatch("norm.weight", torch.float32, (2, 2), torch.full((2, 2), 2.0)),
+                _FakePatch("qkv_proj.q_proj.weight", torch.float8_e4m3fn, (2, 2), q0.reshape(-1)),
+                _FakePatch("qkv_proj.k_proj.weight", torch.float8_e4m3fn, (2, 2), k0.reshape(-1)),
+                _FakePatch("qkv_proj.v_proj.weight", torch.float8_e4m3fn, (2, 2), v0.reshape(-1)),
+                _FakePatch("qkv_proj.weight_scale_inv", torch.float32, (1, 1), torch.tensor([5.0])),
+                _FakePatch("clean_proj.weight", torch.float8_e4m3fn, (2, 2), c0.reshape(-1)),
+                _FakePatch("clean_proj.weight_scale_inv", torch.float32, (1, 1), torch.tensor([9.0])),
+                _FakePatch("norm.weight", torch.float32, (2, 2), torch.full((4,), 2.0)),
             ],
         )
         engine.finish_weight_update()
@@ -516,6 +522,40 @@ def test_sparse_nccl_uint8_and_e8m0_masked_sparse_updates():
         expected_w1 = torch.tensor([[0x10, 0x20], [0xAA, 0x40]], dtype=torch.uint8)
         assert torch.equal(model.touched_moe.w13.data, torch.cat([expected_w1, w3_0], dim=0).bitwise_xor(0x0F))
         assert model.touched_moe.w13_scale.data.view(torch.uint8).reshape(-1).tolist() == [120, 121, 122, 129]
+
+
+def test_sparse_nccl_int32_router_param_patch():
+    """Verify sparse updates for integer params (e.g. DeepSeek-V4 layers.*.ffn.gate.tid2eid)."""
+    with _fake_vllm_modules() as env:
+
+        class _RouterModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.tid2eid = torch.nn.Parameter(torch.tensor([0, 1, 2, 3], dtype=torch.int32), requires_grad=False)
+
+            def load_weights(self, weights):
+                loaded = set()
+                for name, tensor in weights:
+                    if name == "layers.0.ffn.gate.tid2eid":
+                        self.tid2eid.data.copy_(tensor)
+                        loaded.add(name)
+                return loaded
+
+        model = _RouterModel()
+        loaded = env.snc.load_checkpoint_weight_patches(
+            model,
+            [
+                _FakePatch(
+                    name="layers.0.ffn.gate.tid2eid",
+                    dtype=torch.int32,
+                    shape=(4,),
+                    values=torch.tensor([7, 9], dtype=torch.int32),
+                    indices=torch.tensor([1, 3], dtype=torch.int32),
+                )
+            ],
+        )
+        assert loaded == {"layers.0.ffn.gate.tid2eid"}
+        assert model.tid2eid.data.tolist() == [0, 7, 2, 9]
 
 
 def test_patch_vllm_pynccl_e8m0_dtype():
