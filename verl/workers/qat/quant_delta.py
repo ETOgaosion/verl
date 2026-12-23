@@ -759,36 +759,85 @@ def _pair_quant_pieces(
     return paired, paired_names, q_suffixes, s_suffixes
 
 
+def _pack_tensor_bytes(tensor: torch.Tensor) -> tuple[str, tuple[int, ...], bytes]:
+    cpu = tensor.detach().cpu().contiguous()
+    raw = bytes(cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return str(cpu.dtype).removeprefix("torch."), tuple(cpu.shape), raw
+
+
+def _unpack_tensor_bytes(packed: tuple[str, tuple[int, ...], bytes]) -> torch.Tensor:
+    dtype_name, shape, raw = packed
+    dtype = getattr(torch, dtype_name)
+    if not raw:
+        return torch.empty(shape, dtype=dtype)
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(dtype).reshape(shape)
+
+
 def gather_patches(patches: list[BlockPatch]) -> list[BlockPatch]:
     """Collect every rank's block patches. All ranks must call this."""
     import torch.distributed as dist
 
     if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
         return patches
+    # Serialize tensors as primitive (dtype, shape, bytes) tuples so Megatron's
+    # weights_only=True unpickler in all_gather_object never sees torch storages
+    # (which fail on UntypedStorage / FP8 / BF16 dtypes).
     payload = [
-        BlockPatch(
-            name=patch.name,
-            block_ids=patch.block_ids.detach().cpu(),
-            qdata=patch.qdata.detach().cpu(),
-            scales=patch.scales.detach().cpu(),
-            rows=patch.rows,
-            blocks_per_row=patch.blocks_per_row,
-            bytes_per_block=patch.bytes_per_block,
-            scale_dtype=patch.scale_dtype,
-            layout=patch.layout,
-            q_suffix=patch.q_suffix,
-            s_suffix=patch.s_suffix,
-            block_rows=patch.block_rows,
-            cols=patch.cols,
+        (
+            patch.name,
+            _pack_tensor_bytes(patch.block_ids),
+            _pack_tensor_bytes(patch.qdata),
+            _pack_tensor_bytes(patch.scales),
+            patch.rows,
+            patch.blocks_per_row,
+            patch.bytes_per_block,
+            patch.scale_dtype,
+            patch.layout,
+            patch.q_suffix,
+            patch.s_suffix,
+            patch.block_rows,
+            patch.cols,
         )
         for patch in patches
     ]
-    gathered: list[list[BlockPatch] | None] = [None] * dist.get_world_size()
+    gathered: list[list[tuple] | None] = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, payload)
     merged: list[BlockPatch] = []
     for part in gathered:
         if part:
-            merged.extend(part)
+            for item in part:
+                (
+                    name,
+                    block_ids_p,
+                    qdata_p,
+                    scales_p,
+                    rows,
+                    blocks_per_row,
+                    bytes_per_block,
+                    scale_dtype,
+                    layout,
+                    q_suffix,
+                    s_suffix,
+                    block_rows,
+                    cols,
+                ) = item
+                merged.append(
+                    BlockPatch(
+                        name=name,
+                        block_ids=_unpack_tensor_bytes(block_ids_p),
+                        qdata=_unpack_tensor_bytes(qdata_p),
+                        scales=_unpack_tensor_bytes(scales_p),
+                        rows=rows,
+                        blocks_per_row=blocks_per_row,
+                        bytes_per_block=bytes_per_block,
+                        scale_dtype=scale_dtype,
+                        layout=layout,
+                        q_suffix=q_suffix,
+                        s_suffix=s_suffix,
+                        block_rows=block_rows,
+                        cols=cols,
+                    )
+                )
     return merged
 
 
@@ -799,21 +848,30 @@ def gather_dense_patches(patches: list[DensePatch]) -> list[DensePatch]:
     if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
         return patches
     payload = [
-        DensePatch(
-            name=patch.name,
-            full_shape=patch.full_shape,
-            indices=patch.indices.detach().cpu(),
-            values=patch.values.detach().cpu(),
-            total_numel=patch.total_numel,
+        (
+            patch.name,
+            tuple(patch.full_shape),
+            _pack_tensor_bytes(patch.indices),
+            _pack_tensor_bytes(patch.values),
+            patch.total_numel,
         )
         for patch in patches
     ]
-    gathered: list[list[DensePatch] | None] = [None] * dist.get_world_size()
+    gathered: list[list[tuple] | None] = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, payload)
     merged: list[DensePatch] = []
     for part in gathered:
         if part:
-            merged.extend(part)
+            for name, full_shape, indices_p, values_p, total_numel in part:
+                merged.append(
+                    DensePatch(
+                        name=name,
+                        full_shape=tuple(full_shape),
+                        indices=_unpack_tensor_bytes(indices_p),
+                        values=_unpack_tensor_bytes(values_p),
+                        total_numel=total_numel,
+                    )
+                )
     return merged
 
 
