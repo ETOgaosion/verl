@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import time
 from collections.abc import Iterator, Mapping
@@ -49,6 +48,44 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
+
+
+_SCALE_SUFFIXES = (
+    ".weight_scale",
+    ".weight_scale_inv",
+    ".weight_global_scale",
+    ".input_global_scale",
+    ".scale",
+    ".scale_inv",
+)
+
+
+def _maybe_cast_rollout_dtype(name: str, tensor: torch.Tensor, rollout_dtype: torch.dtype) -> torch.Tensor:
+    if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32) and tensor.dtype != rollout_dtype:
+        if name.endswith(_SCALE_SUFFIXES):
+            return tensor
+        return tensor.to(rollout_dtype)
+    return tensor
+
+
+def _changed_indices_raw(current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+    itemsize = current.element_size()
+    cur_u8 = current.contiguous().view(torch.uint8)
+    prev_u8 = previous.contiguous().view(torch.uint8)
+    if itemsize == 1:
+        changed = cur_u8 != prev_u8
+    else:
+        changed = (cur_u8.view(-1, itemsize) != prev_u8.view(-1, itemsize)).any(dim=-1)
+    return torch.nonzero(changed, as_tuple=False).reshape(-1)
+
+
+def _update_snap_in_place(snap: torch.Tensor, idx_cpu: torch.Tensor, vals_cpu: torch.Tensor) -> None:
+    """Apply sparse CPU updates into ``snap`` using uint8 view for 1-byte dtypes (e.g. fp8/e8m0)."""
+    flat = snap.view(-1)
+    if flat.dtype.itemsize == 1:
+        flat.view(torch.uint8).index_copy_(0, idx_cpu, vals_cpu.contiguous().view(torch.uint8))
+    else:
+        flat.index_copy_(0, idx_cpu, vals_cpu)
 
 
 def _large_expert_layout(name: str, shape: tuple[int, ...], dtype: torch.dtype, hf_config: Any):
@@ -485,9 +522,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
         def _seed_tensor(name: str, tensor: torch.Tensor) -> None:
             nonlocal total_elems
-            tensor = tensor.detach()
-            if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32) and tensor.dtype != self.rollout_dtype:
-                tensor = tensor.to(self.rollout_dtype)
+            tensor = _maybe_cast_rollout_dtype(name, tensor.detach(), self.rollout_dtype)
             if not is_sender:
                 del tensor
                 return
@@ -505,109 +540,82 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
         quantizer = getattr(engine, "_rollout_weight_quantizer", None)
         block_delta = quantizer is not None and getattr(quantizer, "block_delta", False)
+        passthrough_delta = quantizer is not None and getattr(quantizer, "passthrough_delta", False)
         if not self._shard_seeded:
-            if not self.skip_seed:
+            if passthrough_delta:
+                self._passthrough_snaps: dict[str, torch.Tensor] = {}
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
-                    _seed_tensor(name, tensor)
+                    t_cast = _maybe_cast_rollout_dtype(name, tensor.detach(), self.rollout_dtype)
+                    if is_sender:
+                        self._passthrough_snaps[name] = t_cast.to(device="cpu", copy=True).contiguous()
+                        if not self.skip_seed:
+                            _seed_tensor(name, t_cast)
+                    del t_cast
                 if total_elems > 0:
                     self._seeded_total_elems = total_elems
-            if block_delta:
-                from verl.workers.qat.quant_delta import diff_quant_export, iter_quantized_export
-
-                self._quant_snaps = {}
-                diff_quant_export(
-                    list(iter_quantized_export(engine, quantizer)),
-                    self._quant_snaps,
-                    layout=getattr(quantizer, "live_layout", "origin"),
-                )
             else:
-                engine.prime_delta_snapshots()
+                if not self.skip_seed:
+                    for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
+                        _seed_tensor(name, tensor)
+                    if total_elems > 0:
+                        self._seeded_total_elems = total_elems
+                if block_delta:
+                    from verl.workers.qat.quant_delta import diff_quant_elements, iter_quantized_export
+
+                    self._quant_snaps = {}
+                    diff_quant_elements(iter_quantized_export(engine, quantizer), self._quant_snaps)
+                else:
+                    engine.prime_delta_snapshots()
             self._shard_seeded = True
+        elif passthrough_delta:
+            for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
+                t_cast = _maybe_cast_rollout_dtype(name, tensor.detach(), self.rollout_dtype)
+                if not is_sender:
+                    del t_cast
+                    continue
+                prev = self._passthrough_snaps.get(name)
+                if prev is None or prev.shape != t_cast.shape or prev.dtype != t_cast.dtype:
+                    self._passthrough_snaps[name] = t_cast.to(device="cpu", copy=True).contiguous()
+                    _seed_tensor(name, t_cast)
+                    del t_cast
+                    continue
+                flat = t_cast.contiguous().view(-1)
+                total_elems += flat.numel()
+                prev_dev = prev.to(device=flat.device).view(-1)
+                idx = _changed_indices_raw(flat, prev_dev)
+                del prev_dev
+                if idx.numel() > 0:
+                    vals = flat[idx]
+                    _update_snap_in_place(prev, idx.cpu(), vals.cpu())
+                    if flat.numel() < _SPARSE_INDEX_LIMIT:
+                        _push(name, tuple(t_cast.shape), idx.to(torch.int32), vals)
+                    else:
+                        parts, transpose = _large_expert_layout(name, tuple(t_cast.shape), t_cast.dtype, hf_config)
+                        for patch in _split_large_expert_delta(parts, transpose, tuple(t_cast.shape), idx, vals):
+                            _push(*patch)
+                del t_cast
         elif block_delta:
             from verl.workers.qat.quant_delta import (
-                diff_quant_export,
+                diff_quant_elements,
                 gather_dense_patches,
-                gather_patches,
                 iter_quantized_export,
                 reduce_vote,
             )
 
-            vote, patches, dense_patches = diff_quant_export(
-                list(iter_quantized_export(engine, quantizer)),
-                self._quant_snaps,
-                layout=getattr(quantizer, "live_layout", "origin"),
-            )
+            vote, elem_patches = diff_quant_elements(iter_quantized_export(engine, quantizer), self._quant_snaps)
             use_raw = reduce_vote(vote) or getattr(quantizer, "live_layout", "origin") != "canonical"
             if use_raw:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
                     _seed_tensor(name, tensor)
             else:
-                patches = gather_patches(patches)
-                dense_patches = gather_dense_patches(dense_patches)
+                elem_patches = gather_dense_patches(elem_patches)
             if not use_raw and is_sender:
-                seen_quant: set[str] = set()
-                for patch in patches:
-                    block_rows = getattr(patch, "block_rows", 1)
-                    cols = getattr(patch, "cols", 0) or (patch.blocks_per_row * patch.bytes_per_block)
-                    scale_rows = math.ceil(patch.rows / block_rows)
-                    if patch.name not in seen_quant:
-                        seen_quant.add(patch.name)
-                        total_elems += patch.rows * cols + scale_rows * patch.blocks_per_row
-                    width = patch.bytes_per_block
-                    ids = patch.block_ids.to(torch.int64)
-                    if block_rows == 1:
-                        byte_ids = (ids.unsqueeze(1) * width + torch.arange(width, device=ids.device)).reshape(-1)
-                        q_vals = patch.qdata.reshape(-1)
-                    else:
-                        block_cols = width // block_rows
-                        idx_dtype = torch.int32 if patch.rows * cols < _SPARSE_INDEX_LIMIT else torch.int64
-                        ids_t = ids.to(idx_dtype)
-                        br = torch.div(ids_t, patch.blocks_per_row, rounding_mode="floor")
-                        bc = ids_t - br * patch.blocks_per_row
-                        r = (
-                            br[:, None, None] * block_rows
-                            + torch.arange(block_rows, dtype=idx_dtype, device=ids.device)[None, :, None]
-                        )
-                        c = (
-                            bc[:, None, None] * block_cols
-                            + torch.arange(block_cols, dtype=idx_dtype, device=ids.device)[None, None, :]
-                        )
-                        if patch.rows % block_rows == 0 and cols % block_cols == 0:
-                            byte_ids = (r * cols + c).reshape(-1)
-                            q_vals = patch.qdata.reshape(-1)
-                        else:
-                            mask = (r < patch.rows) & (c < cols)
-                            byte_ids = (r * cols + c)[mask]
-                            q_vals = patch.qdata.view(-1, block_rows, block_cols)[mask]
-                    packed_name = (
-                        patch.name
-                        if patch.name.endswith("weight")
-                        else f"{patch.name}{getattr(patch, 'q_suffix', 'weight_packed')}"
-                    )
-                    scale_name = f"{patch.name}{getattr(patch, 's_suffix', 'weight_scale')}"
-                    _push(
-                        packed_name,
-                        (patch.rows, cols),
-                        byte_ids.to(torch.int32),
-                        q_vals,
-                    )
-                    _push(
-                        scale_name,
-                        (scale_rows, patch.blocks_per_row),
-                        ids.to(torch.int32),
-                        patch.scales.reshape(-1),
-                    )
-                seen_dense: set[str] = set()
-                for dp in dense_patches:
-                    if dp.name not in seen_dense:
-                        seen_dense.add(dp.name)
+                seen_elem: set[str] = set()
+                for dp in elem_patches:
+                    if dp.name not in seen_elem:
+                        seen_elem.add(dp.name)
                         total_elems += dp.total_numel or int(torch.tensor(dp.full_shape).prod().item())
-                    vals = dp.values
-                    if (
-                        vals.dtype in (torch.float16, torch.bfloat16, torch.float32)
-                        and vals.dtype != self.rollout_dtype
-                    ):
-                        vals = vals.to(self.rollout_dtype)
+                    vals = _maybe_cast_rollout_dtype(dp.name, dp.values, self.rollout_dtype)
                     idx = dp.indices.to(torch.int32)
                     for s in range(0, int(idx.numel()), _SPARSE_MAX_ENTRY_ELEMS):
                         e = min(s + _SPARSE_MAX_ENTRY_ELEMS, int(idx.numel()))

@@ -418,7 +418,7 @@ def test_fp8_block_2d_tile_diff_scatter_and_vllm_sparse_push(monkeypatch):
     assert float(live_s[4, 1]) == 3.5
 
     store = RolloutOriginStore()
-    store.prime("kv.", w0, s0)
+    store.prime("kv.", w0.clone(), s0.clone())
     flush = assemble_quant_flush(patches)
     meta = flush.blocks[0]
     store.apply_blocks(
@@ -574,8 +574,9 @@ def test_fp8_block_2d_tile_diff_scatter_and_vllm_sparse_push(monkeypatch):
     asyncio.run(ce.send_weights(eng, global_steps=1))
     pushed = {sp.name: sp for sp in chunks[0]}
     assert set(pushed) == {"kv.weight", "kv.weight_scale_inv"}
-    # Edge tile (4, 1) has height 64 (=576-512) and width 128 -> 64*128 = 8192 bytes
-    assert pushed["kv.weight"].indices.numel() == 64 * 128
+    # Element-level diff emits only the 1 changed FP8 byte + 1 changed float32 scale.
+    assert pushed["kv.weight"].indices.tolist() == [520 * 256 + 140]
+    assert pushed["kv.weight_scale_inv"].values.dtype == torch.float32
     dst_q = w0.clone()
     dst_q.view(torch.uint8).view(-1).index_copy_(
         0, pushed["kv.weight"].indices.long(), pushed["kv.weight"].values.view(torch.uint8)
@@ -686,3 +687,164 @@ def test_3d_moe_and_row_parallel_multi_run_quant_export(monkeypatch):
     assert patches[0].name == "model.layers.0.self_attn.o_proj."
     assert patches[0].s_suffix == "weight_scale_inv"
     assert patches[0].block_ids.tolist() == [3]
+
+
+def test_deepseek_v4_passthrough_vllm_sparse_nccl_end_to_end(monkeypatch):
+    """DeepSeek-V4 mixed FP8 (E4M3 + UE8M0) + MoE packed FP4 (uint8) works with vllm_sparse_nccl."""
+    import asyncio
+    import importlib
+    import sys
+    import types
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from verl.workers.qat import dispatch_rollout_weight_quantizer
+
+    hf_cfg = SimpleNamespace(
+        model_type="deepseek_v4",
+        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128], "scale_fmt": "ue8m0"},
+        text_config=None,
+    )
+    model_cfg = SimpleNamespace(local_path="/model", hf_config=hf_cfg)
+    rollout_cfg = SimpleNamespace(
+        name="vllm",
+        checkpoint_engine=SimpleNamespace(backend="vllm_sparse_nccl"),
+        quantization=SimpleNamespace(linear=None, moe=None, ignore=[], config_file=None),
+    )
+    quantizer = dispatch_rollout_weight_quantizer(model_config=model_cfg, rollout_config=rollout_cfg)
+    assert quantizer is not None
+    assert quantizer.passthrough is True
+    assert quantizer.passthrough_delta is True
+
+    @dataclass
+    class _SparseWeightPatch:
+        name: str
+        indices: torch.Tensor
+        values: torch.Tensor
+        full_shape: tuple[int, ...]
+
+    @dataclass
+    class _SparseNCCLTrainerInitInfo:
+        master_address: str
+        master_port: int
+        world_size: int
+        rank: int
+
+    chunks: list = []
+
+    class _FakeTrainerEngine:
+        def send_weight_chunk(self, ps):
+            chunks.append(list(ps))
+
+    class _FakeFactory:
+        @classmethod
+        def trainer_init(cls, init_info, *, client, source=None):
+            return _FakeTrainerEngine()
+
+    mod_wt = types.ModuleType("vllm.distributed.weight_transfer")
+    mod_wt.WeightTransferTrainerFactory = _FakeFactory
+    mod_base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    mod_base.WeightSource = object
+    mod_base._dtensor_layout = None
+    mod_sparse = types.ModuleType("vllm.distributed.weight_transfer.sparse_nccl_engine")
+    mod_sparse.SparseNCCLTrainerInitInfo = _SparseNCCLTrainerInitInfo
+    mod_sparse.SparseWeightPatch = _SparseWeightPatch
+    for n, m in [
+        ("vllm", types.ModuleType("vllm")),
+        ("vllm.distributed", types.ModuleType("vllm.distributed")),
+        ("vllm.distributed.weight_transfer", mod_wt),
+        ("vllm.distributed.weight_transfer.base", mod_base),
+        ("vllm.distributed.weight_transfer.sparse_nccl_engine", mod_sparse),
+    ]:
+        monkeypatch.setitem(sys.modules, n, m)
+    monkeypatch.setitem(sys.modules, "ray", types.ModuleType("ray"))
+    monkeypatch.setitem(sys.modules, "verl.utils.ray_utils", types.ModuleType("verl.utils.ray_utils"))
+    sys.modules["verl.utils.ray_utils"].get_free_port = lambda ip: (29500, None)
+    monkeypatch.setitem(sys.modules, "verl.checkpoint_engine.base", types.ModuleType("verl.checkpoint_engine.base"))
+
+    class _CE:
+        pass
+
+    class _Reg:
+        @staticmethod
+        def register(_name):
+            return lambda cls: cls
+
+    sys.modules["verl.checkpoint_engine.base"].CheckpointEngine = _CE
+    sys.modules["verl.checkpoint_engine.base"].CheckpointEngineRegistry = _Reg
+    mod_dce = types.ModuleType("verl.checkpoint_engine.delta_checkpoint_engine")
+    mod_dce._GatherQueue = object
+    monkeypatch.setitem(sys.modules, "verl.checkpoint_engine.delta_checkpoint_engine", mod_dce)
+
+    import verl.checkpoint_engine.vllm_weight_transfer as vwt
+
+    vwt = importlib.reload(vwt)
+
+    class _FakeClient:
+        total_workers = 1
+        replica_world_sizes = [1]
+
+        def start_weight_update(self):
+            pass
+
+        def finish_weight_update(self):
+            pass
+
+    dense_w0 = torch.zeros((4, 4), dtype=torch.float8_e4m3fn)
+    dense_s0 = torch.full((2, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    moe_w0 = torch.full((4, 4), 0x12, dtype=torch.uint8)
+    moe_s0 = torch.full((4, 2), 126, dtype=torch.uint8)
+    norm0 = torch.ones((4,), dtype=torch.bfloat16)
+
+    class _FakeDsv4Engine:
+        _rollout_weight_quantizer = quantizer
+
+        def __init__(self):
+            self.state = {
+                "model.layers.0.self_attn.wq_a.weight": dense_w0.clone(),
+                "model.layers.0.self_attn.wq_a.weight_scale_inv": dense_s0.clone(),
+                "model.layers.0.mlp.experts.0.gate_proj.weight": moe_w0.clone(),
+                "model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv": moe_s0.clone(),
+                "model.layers.0.input_layernorm.weight": norm0.clone(),
+            }
+
+        def get_per_tensor_param(self, **kwargs):
+            return quantizer(list(self.state.items())), None
+
+    monkeypatch.setattr(vwt, "_broadcast_rendezvous_endpoint", lambda rank: ("127.0.0.1", 29500))
+    ce = vwt.VLLMWeightTransferCheckpointEngine(bucket_size=64 << 20, is_master=True, rollout_dtype=torch.bfloat16)
+    ce.vllm_backend = "sparse_nccl"
+    ce._client = _FakeClient()
+    eng = _FakeDsv4Engine()
+
+    # Step 0: dense seed
+    m0 = asyncio.run(ce.send_weights(eng, global_steps=0))
+    assert m0["checkpoint_engine/changed_ratio"] == 1.0
+    chunks.clear()
+
+    # Step 1: mutate 1 FP8 byte, 1 UE8M0 scale, 2 packed FP4 uint8 bytes, 0 norm elements
+    eng.state["model.layers.0.self_attn.wq_a.weight"][1, 2] = 3.0
+    eng.state["model.layers.0.self_attn.wq_a.weight_scale_inv"].view(torch.uint8)[0, 1] = 128
+    eng.state["model.layers.0.mlp.experts.0.gate_proj.weight"][2, 3] = 0xAB
+    eng.state["model.layers.0.mlp.experts.0.gate_proj.weight"][0, 0] = 0xCD
+
+    m1 = asyncio.run(ce.send_weights(eng, global_steps=1))
+    assert m1["checkpoint_engine/changed_elems"] == 4.0
+    pushed = {sp.name: sp for sp in chunks[0]}
+    assert set(pushed) == {
+        "model.layers.0.self_attn.wq_a.weight",
+        "model.layers.0.self_attn.wq_a.weight_scale_inv",
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+    }
+    assert pushed["model.layers.0.self_attn.wq_a.weight"].indices.tolist() == [6]
+    assert pushed["model.layers.0.self_attn.wq_a.weight_scale_inv"].values.dtype == torch.float8_e8m0fnu
+    assert pushed["model.layers.0.self_attn.wq_a.weight_scale_inv"].indices.tolist() == [1]
+    assert pushed["model.layers.0.mlp.experts.0.gate_proj.weight"].values.dtype == torch.uint8
+    assert pushed["model.layers.0.mlp.experts.0.gate_proj.weight"].indices.tolist() == [0, 11]
+    assert pushed["model.layers.0.mlp.experts.0.gate_proj.weight"].values.tolist() == [0xCD, 0xAB]
+
+    # Step 2: no change -> empty delta (0 flushes)
+    chunks.clear()
+    m2 = asyncio.run(ce.send_weights(eng, global_steps=2))
+    assert m2["checkpoint_engine/changed_elems"] == 0.0
+    assert chunks == []

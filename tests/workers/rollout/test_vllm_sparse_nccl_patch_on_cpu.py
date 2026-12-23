@@ -395,3 +395,124 @@ def test_sparse_nccl_quantized_step0_and_partial_sparse_updates():
         assert torch.equal(model.qkv_proj.weight_scale_inv.data, torch.full((2, 4), 17, dtype=torch.int32))
         # Untouched qkv_proj.weight must retain Step 1 checkpoint values after PWAL (no double XOR!).
         assert torch.equal(model.qkv_proj.weight.data, expected_qkv_runtime)
+
+
+def test_sparse_nccl_uint8_and_e8m0_masked_sparse_updates():
+    """Verify two-pass explicit-mask sparse updates for non-NaN dtypes (uint8 packed FP4, e8m0 scales)."""
+    with _fake_vllm_modules() as env:
+
+        class _FakePackedFP4Method(env.QuantizeMethodBase):
+            def __init__(self):
+                self.pwal_calls = 0
+
+            def process_weights_after_loading(self, layer):
+                self.pwal_calls += 1
+                # Repack uint8 bytes in-place (bitwise XOR 0x0F) to simulate MXFP4/Marlin PWAL.
+                layer.w13.data.bitwise_xor_(0x0F)
+
+        class _FakeMoELayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.quant_method = _FakePackedFP4Method()
+                self.w13 = torch.nn.Parameter(torch.zeros((4, 2), dtype=torch.uint8), requires_grad=False)
+                self.w13_scale = torch.nn.Parameter(
+                    torch.full((4, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu), requires_grad=False
+                )
+                self.w13.weight_loader = self._load_w13
+                self.w13_scale.weight_loader = self._load_scale
+
+            def _load_w13(self, param, loaded, shard_id):
+                offset = 0 if shard_id == "w1" else 2
+                param.data[offset : offset + 2].copy_(loaded)
+
+            def _load_scale(self, param, loaded, shard_id):
+                offset = 0 if shard_id == "w1" else 2
+                param.data[offset : offset + 2].copy_(loaded)
+
+        class _FakeDsv4Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.touched_moe = _FakeMoELayer()
+                self.clean_moe = _FakeMoELayer()
+                self._ckpt_owner = object()
+                for p in (
+                    self.touched_moe.w13,
+                    self.touched_moe.w13_scale,
+                    self.clean_moe.w13,
+                    self.clean_moe.w13_scale,
+                ):
+                    p._ckpt = (
+                        self._ckpt_owner,
+                        (tuple(p.shape), tuple(p.stride()), p.dtype, p.storage_offset()),
+                        {"weight_loader": p.weight_loader},
+                        p.untyped_storage().data_ptr(),
+                    )
+                self.touched_moe.quant_method.process_weights_after_loading(self.touched_moe)
+                self.clean_moe.quant_method.process_weights_after_loading(self.clean_moe)
+
+            def load_weights(self, weights):
+                loaded = set()
+                for name, tensor in weights:
+                    mod_name, shard_id, param_name = name.split(".")
+                    mod = getattr(self, mod_name)
+                    param = getattr(mod, param_name)
+                    param.weight_loader(param, tensor, shard_id)
+                    loaded.add(name)
+                return loaded
+
+        model = _FakeDsv4Model()
+        engine = env.snc.SparseNCCLWeightTransferEngine(model)
+
+        # Step 0: dense seed for both MoE layers
+        w1_0 = torch.tensor([[0x10, 0x20], [0x30, 0x40]], dtype=torch.uint8)
+        w3_0 = torch.tensor([[0x50, 0x60], [0x70, 0x80]], dtype=torch.uint8)
+        s1_0 = torch.tensor([[120], [121]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        s3_0 = torch.tensor([[122], [123]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+        engine.start_weight_update()
+        env.snc.load_checkpoint_weight_patches(
+            model,
+            [
+                _FakePatch("touched_moe.w1.w13", torch.uint8, (2, 2), w1_0.reshape(-1)),
+                _FakePatch("touched_moe.w3.w13", torch.uint8, (2, 2), w3_0.reshape(-1)),
+                _FakePatch("touched_moe.w1.w13_scale", torch.float8_e8m0fnu, (2, 1), s1_0.reshape(-1)),
+                _FakePatch("touched_moe.w3.w13_scale", torch.float8_e8m0fnu, (2, 1), s3_0.reshape(-1)),
+                _FakePatch("clean_moe.w1.w13", torch.uint8, (2, 2), w1_0.reshape(-1)),
+                _FakePatch("clean_moe.w3.w13", torch.uint8, (2, 2), w3_0.reshape(-1)),
+            ],
+        )
+        engine.finish_weight_update()
+
+        assert model.touched_moe.quant_method.pwal_calls == 2
+        assert model.clean_moe.quant_method.pwal_calls == 2
+        assert torch.equal(model.touched_moe.w13.data, torch.cat([w1_0, w3_0], dim=0).bitwise_xor(0x0F))
+
+        # Step 1: sparse patch ONLY 1 uint8 byte of touched_moe.w1 and 1 e8m0 scale of touched_moe.w3
+        engine.start_weight_update()
+        env.snc.load_checkpoint_weight_patches(
+            model,
+            [
+                _FakePatch(
+                    "touched_moe.w1.w13",
+                    torch.uint8,
+                    (2, 2),
+                    torch.tensor([0xAA], dtype=torch.uint8),
+                    torch.tensor([2], dtype=torch.int64),  # row 1, col 0
+                ),
+                _FakePatch(
+                    "touched_moe.w3.w13_scale",
+                    torch.float8_e8m0fnu,
+                    (2, 1),
+                    torch.tensor([129], dtype=torch.uint8).view(torch.float8_e8m0fnu),
+                    torch.tensor([1], dtype=torch.int64),
+                ),
+            ],
+        )
+        engine.finish_weight_update()
+
+        # clean_moe must NOT re-run PWAL; touched_moe re-ran PWAL with preserved w3 and updated w1[1, 0].
+        assert model.clean_moe.quant_method.pwal_calls == 2
+        assert model.touched_moe.quant_method.pwal_calls == 3
+        expected_w1 = torch.tensor([[0x10, 0x20], [0xAA, 0x40]], dtype=torch.uint8)
+        assert torch.equal(model.touched_moe.w13.data, torch.cat([expected_w1, w3_0], dim=0).bitwise_xor(0x0F))
+        assert model.touched_moe.w13_scale.data.view(torch.uint8).reshape(-1).tolist() == [120, 121, 122, 129]

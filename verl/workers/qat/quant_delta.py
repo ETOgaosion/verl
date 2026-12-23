@@ -980,8 +980,8 @@ def diff_quant_export(shards, snaps: dict, *, layout: str) -> tuple[QuantVote, l
                 padded.view(scale_rows, block_rows, scale_cols, block_cols).permute(0, 2, 1, 3).contiguous().cpu()
             )
         snaps[key] = {
-            "qdata": snapped_q,
-            "scale": scale.detach().cpu(),
+            "qdata": snapped_q.clone(),
+            "scale": scale.detach().to(device="cpu", copy=True),
             "global_scale": previous_scale,
         }
         vote.changed += int(ids.numel())
@@ -1048,6 +1048,73 @@ def diff_quant_export(shards, snaps: dict, *, layout: str) -> tuple[QuantVote, l
                 )
             )
     return vote, patches, dense_patches
+
+
+def _changed_flat_indices(current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+    """Return 1-D int64 indices whose raw byte representation differs between ``current`` and ``previous``."""
+    itemsize = current.element_size()
+    cur_u8 = current.contiguous().view(torch.uint8)
+    prev_u8 = previous.contiguous().view(torch.uint8)
+    if itemsize == 1:
+        changed = cur_u8 != prev_u8
+    else:
+        changed = (cur_u8.view(-1, itemsize) != prev_u8.view(-1, itemsize)).any(dim=-1)
+    return torch.nonzero(changed, as_tuple=False).reshape(-1)
+
+
+def diff_quant_elements(shards, snaps: dict) -> tuple[QuantVote, list[DensePatch]]:
+    """Element-level byte-exact diff over quantized and unquantized shards.
+
+    Avoids inflating 128x128 FP8_BLOCK tiles (16,384 elements/block) to 100% refresh when
+    only a small fraction of elements change; suited for element-scatter receivers like
+    ``vllm_sparse_nccl``.
+    """
+    vote = QuantVote()
+    patches: list[DensePatch] = []
+    for name, local, spec in shards:
+        if not getattr(spec, "contributes", True) or local.numel() == 0:
+            continue
+        if name.endswith(".weight_global_scale"):
+            key = name[: -len("weight_global_scale")]
+            current_gs = local.detach().float().reshape(()).cpu()
+            prev_gs = snaps.get(("global_scale", key))
+            if prev_gs is not None and not torch.equal(prev_gs, current_gs):
+                vote.refresh = True
+            snaps[("global_scale", key)] = current_gs
+        place = getattr(spec, "place", 0)
+        if isinstance(place, BlockPlacement):
+            place_key: tuple = ("block", place.global_offset, place.local_shape)
+        elif isinstance(place, int):
+            place_key = ("int", place)
+        else:
+            vote.aligned = False
+            continue
+        flat = local.detach().contiguous().reshape(-1)
+        flat_cpu = flat.to(device="cpu", copy=True)
+        snap_key = (name, place_key)
+        prev = snaps.get(snap_key)
+        if prev is None or prev.shape != flat_cpu.shape or prev.dtype != flat_cpu.dtype:
+            local_idx = torch.arange(flat_cpu.numel(), dtype=torch.int64)
+        else:
+            local_idx = _changed_flat_indices(flat_cpu, prev)
+        snaps[snap_key] = flat_cpu
+        vote.changed += int(local_idx.numel())
+        vote.total += int(flat_cpu.numel())
+        if local_idx.numel():
+            if isinstance(place, BlockPlacement):
+                global_idx = translate_flat_indices(local_idx, place)
+            else:
+                global_idx = local_idx + place
+            patches.append(
+                DensePatch(
+                    name=name,
+                    full_shape=tuple(int(d) for d in spec.full_shape),
+                    indices=global_idx,
+                    values=flat[local_idx.to(device=flat.device)],
+                    total_numel=int(flat_cpu.numel()),
+                )
+            )
+    return vote, patches
 
 
 def diff_quant_shards(shards, snaps: dict, *, layout: str) -> tuple[QuantVote, list[BlockPatch]]:

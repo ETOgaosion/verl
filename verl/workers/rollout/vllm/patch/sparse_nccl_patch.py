@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import functools
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -29,12 +29,30 @@ def _layout(t: torch.Tensor) -> tuple[tuple[int, ...], tuple[int, ...], torch.dt
     return tuple(t.shape), tuple(t.stride()), t.dtype, t.storage_offset()
 
 
+def _as_uint8_view(t: torch.Tensor) -> torch.Tensor:
+    """Zero-copy uint8 view for any 1-byte tensor, including non-contiguous strided slices."""
+    if t.dtype == torch.uint8:
+        return t
+    out = torch.empty((), dtype=torch.uint8, device=t.device)
+    return out.set_(t.untyped_storage(), t.storage_offset(), t.shape, t.stride())
+
+
+def _supports_nan_mask(dtype: torch.dtype) -> bool:
+    return dtype in (
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+    )
+
+
 def _index_copy_safe(flat: torch.Tensor, indices: torch.Tensor, values: torch.Tensor) -> None:
     """Copy ``values`` into ``flat`` at ``indices``; works around missing CUDA float8 index_copy_."""
     idx = indices.to(device=flat.device, dtype=torch.long)
     vals = values.to(dtype=flat.dtype, device=flat.device)
     if flat.dtype.itemsize == 1:
-        flat.view(torch.uint8).index_copy_(0, idx, vals.contiguous().view(torch.uint8))
+        _as_uint8_view(flat).index_copy_(0, idx, _as_uint8_view(vals.contiguous()))
     else:
         flat.index_copy_(0, idx, vals)
 
@@ -236,15 +254,20 @@ def _load_weights_with_copy_hook(
         source: torch.Tensor,
         non_blocking: bool = False,
     ) -> torch.Tensor:
-        if state is not None:
-            state.on_copy_destination(destination, original_copy)
         if not sparse:
+            if state is not None:
+                state.on_copy_destination(destination, original_copy)
             return original_copy(destination, source, non_blocking=non_blocking)
         if not (destination.is_floating_point() and source.is_floating_point() and destination.shape == source.shape):
             raise NotImplementedError("Sparse checkpoint patches require a same-shaped floating-point final copy")
         source = source.to(dtype=destination.dtype, device=destination.device)
+        nan_mask = torch.isnan(source)
+        if nan_mask.all().item():
+            return destination
+        if state is not None:
+            state.on_copy_destination(destination, original_copy)
         return torch.where(
-            torch.isnan(source),
+            nan_mask,
             destination,
             source,
             out=destination,
@@ -255,6 +278,86 @@ def _load_weights_with_copy_hook(
         return model.load_weights(weights)
     finally:
         torch.Tensor.copy_ = original_copy  # type: ignore[method-assign]
+
+
+def _load_weights_with_explicit_mask(
+    model: torch.nn.Module,
+    mask_weights: list[tuple[str, torch.Tensor]],
+    val_weights: list[tuple[str, torch.Tensor]],
+) -> Iterable[str] | None:
+    """Apply sparse updates for non-NaN dtypes (e.g. uint8 packed FP4, e8m0 scales) via two-pass mask replay."""
+    state: _SparseQuantReloadState | None = getattr(model, "_verl_sparse_state", None)
+    model_ptrs = {p.untyped_storage().data_ptr() for p in model.parameters()}
+    model_ptrs.update(b.untyped_storage().data_ptr() for b in model.buffers())
+    if state is not None:
+        model_ptrs.update(state.ptr_to_params.keys())
+
+    original_copy = torch.Tensor.copy_
+    recorded_masks: deque[torch.Tensor] = deque()
+
+    def record_copy_(
+        destination: torch.Tensor,
+        source: torch.Tensor,
+        non_blocking: bool = False,
+    ) -> torch.Tensor:
+        if destination.untyped_storage().data_ptr() not in model_ptrs:
+            return original_copy(destination, source, non_blocking=non_blocking)
+        src_c = source.contiguous()
+        mask = (_as_uint8_view(src_c) != 0) if src_c.dtype.itemsize == 1 else (src_c != 0)
+        recorded_masks.append(mask)
+        return destination
+
+    def apply_copy_(
+        destination: torch.Tensor,
+        source: torch.Tensor,
+        non_blocking: bool = False,
+    ) -> torch.Tensor:
+        if destination.untyped_storage().data_ptr() not in model_ptrs:
+            return original_copy(destination, source, non_blocking=non_blocking)
+        mask = recorded_masks.popleft().to(device=destination.device)
+        if not mask.any().item():
+            return destination
+        if state is not None:
+            state.on_copy_destination(destination, original_copy)
+        if destination.dtype.itemsize == 1:
+            dst_u8 = _as_uint8_view(destination)
+            src_u8 = _as_uint8_view(source.to(device=destination.device))
+            torch.where(mask, src_u8, dst_u8, out=dst_u8)
+        else:
+            src = source.to(dtype=destination.dtype, device=destination.device)
+            torch.where(mask, src, destination, out=destination)
+        return destination
+
+    torch.Tensor.copy_ = record_copy_  # type: ignore[method-assign]
+    try:
+        model.load_weights(mask_weights)
+    finally:
+        torch.Tensor.copy_ = original_copy  # type: ignore[method-assign]
+
+    torch.Tensor.copy_ = apply_copy_  # type: ignore[method-assign]
+    try:
+        return model.load_weights(val_weights)
+    finally:
+        torch.Tensor.copy_ = original_copy  # type: ignore[method-assign]
+
+
+def _validate_sparse_patches_any_dtype(
+    patches: list[Any],
+    patch_numels: list[int],
+    validate_unique_indices: bool,
+) -> None:
+    """Validate sparse patch shapes, bounds, and optional uniqueness for all dtypes including uint8/e8m0."""
+    for patch, numel in zip(patches, patch_numels, strict=True):
+        idx = patch.indices
+        vals = patch.values
+        if idx.ndim != 1 or vals.ndim != 1 or idx.numel() != vals.numel():
+            raise ValueError(f"Sparse patch {patch.name!r} has mismatched 1D indices/values shapes")
+        if idx.numel() == 0:
+            continue
+        if int(idx.min().item()) < 0 or int(idx.max().item()) >= numel:
+            raise ValueError(f"Sparse patch {patch.name!r} indices out of bounds for numel={numel}")
+        if validate_unique_indices and torch.unique(idx).numel() != idx.numel():
+            raise ValueError(f"Sparse patch {patch.name!r} contains duplicate indices")
 
 
 @torch.no_grad()
@@ -278,40 +381,82 @@ def _patched_load_checkpoint_weight_patches(
     sparse = sparse_flags == {True}
 
     if sparse:
-        cwp._validate_sparse_patches(patch_list, max_chunk_bytes, validate_unique_indices)
+        _validate_sparse_patches_any_dtype(patch_list, patch_numels, validate_unique_indices)
 
-    def _flush(chunk: list[tuple[str, torch.Tensor]]) -> set[str]:
+    def _flush_nan(chunk: list[tuple[str, torch.Tensor]]) -> set[str]:
         if not chunk:
             return set()
         loaded = _load_weights_with_copy_hook(model, chunk, sparse=sparse)
         return set() if loaded is None else set(loaded)
 
+    def _flush_masked(
+        mask_chunk: list[tuple[str, torch.Tensor]], val_chunk: list[tuple[str, torch.Tensor]]
+    ) -> set[str]:
+        if not val_chunk:
+            return set()
+        loaded = _load_weights_with_explicit_mask(model, mask_chunk, val_chunk)
+        return set() if loaded is None else set(loaded)
+
     loaded_names: set[str] = set()
     weight_chunk: list[tuple[str, torch.Tensor]] = []
+    mask_chunk: list[tuple[str, torch.Tensor]] = []
+    chunk_is_masked: bool | None = None
     chunk_names: set[str] = set()
     chunk_bytes = 0
 
+    def _flush_current() -> None:
+        nonlocal chunk_bytes, chunk_is_masked
+        if chunk_is_masked:
+            loaded_names.update(_flush_masked(mask_chunk, weight_chunk))
+            mask_chunk.clear()
+        else:
+            loaded_names.update(_flush_nan(weight_chunk))
+        weight_chunk.clear()
+        chunk_names.clear()
+        chunk_bytes = 0
+        chunk_is_masked = None
+
     for patch, numel in zip(patch_list, patch_numels, strict=True):
         checkpoint_tensor_bytes = numel * torch.empty((), dtype=patch.dtype).element_size()
-        if weight_chunk and (chunk_bytes + checkpoint_tensor_bytes > max_chunk_bytes or patch.name in chunk_names):
-            loaded_names.update(_flush(weight_chunk))
-            weight_chunk = []
-            chunk_names = set()
-            chunk_bytes = 0
+        is_masked = sparse and not _supports_nan_mask(patch.dtype)
+        if weight_chunk and (
+            chunk_is_masked != is_masked
+            or chunk_bytes + checkpoint_tensor_bytes > max_chunk_bytes
+            or patch.name in chunk_names
+        ):
+            _flush_current()
 
+        chunk_is_masked = is_masked
         if patch.indices is None:
             checkpoint_tensor = patch.values.to(dtype=patch.dtype).view(patch.shape)
-        else:
+            weight_chunk.append((patch.name, checkpoint_tensor))
+        elif not is_masked:
             flat = torch.full((numel,), float("nan"), dtype=patch.dtype, device=patch.values.device)
             if patch.values.numel():
                 _index_copy_safe(flat, patch.indices, patch.values)
-            checkpoint_tensor = flat.view(patch.shape)
+            weight_chunk.append((patch.name, flat.view(patch.shape)))
+        else:
+            if patch.dtype.itemsize == 1:
+                mask_flat = torch.zeros((numel,), dtype=torch.uint8, device=patch.values.device)
+                if patch.indices.numel():
+                    mask_flat.index_fill_(0, patch.indices.to(device=mask_flat.device, dtype=torch.long), 1)
+                mask_tensor = mask_flat.view(patch.dtype).view(patch.shape)
+            else:
+                mask_flat = torch.zeros((numel,), dtype=patch.dtype, device=patch.values.device)
+                if patch.indices.numel():
+                    mask_flat.index_fill_(0, patch.indices.to(device=mask_flat.device, dtype=torch.long), 1)
+                mask_tensor = mask_flat.view(patch.shape)
+            val_flat = torch.zeros((numel,), dtype=patch.dtype, device=patch.values.device)
+            if patch.values.numel():
+                _index_copy_safe(val_flat, patch.indices, patch.values)
+            mask_chunk.append((patch.name, mask_tensor))
+            weight_chunk.append((patch.name, val_flat.view(patch.shape)))
 
-        weight_chunk.append((patch.name, checkpoint_tensor))
         chunk_names.add(patch.name)
         chunk_bytes += checkpoint_tensor_bytes
 
-    loaded_names.update(_flush(weight_chunk))
+    if weight_chunk:
+        _flush_current()
     return loaded_names
 
 

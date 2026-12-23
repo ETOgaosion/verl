@@ -591,6 +591,7 @@ def dispatch_rollout_weight_quantizer(
 
 
 _SHARD_BACKENDS = {"delta_sharded", "vllm_sparse_nccl", "sharded_p2p"}
+_PASSTHROUGH_REJECTED_BACKENDS = {"delta_sharded", "sharded_p2p"}
 _BLOCK_DELTA_PRESETS = {"FP8_BLOCK", "MXFP4", "MXFP8", "NVFP4"}
 
 
@@ -605,11 +606,12 @@ def _mark_quantizer_sync(quantizer, quantization_config, quant_method: str, ce_b
     quantizer.quant_presets = presets
     quantizer.supports_shard_quant = bool(presets)
     quantizer.block_delta = bool(presets & _BLOCK_DELTA_PRESETS)
+    quantizer.passthrough_delta = passthrough
     # vLLM DeepGEMM keeps canonical packed weights. SGLang trtllm and NVFP4 keep a CPU origin shard.
     quantizer.live_layout = (
         "canonical" if rollout_name == "vllm" and presets and presets <= {"FP8_BLOCK", "MXFP4", "MXFP8"} else "origin"
     )
-    if ce_backend in _SHARD_BACKENDS and passthrough:
+    if ce_backend in _PASSTHROUGH_REJECTED_BACKENDS and passthrough:
         raise NotImplementedError(
             f"checkpoint_engine.backend={ce_backend!r} cannot shard-export this native mixed layout; "
             "the full export is produced by Megatron-Bridge, not by a local block quantizer"
